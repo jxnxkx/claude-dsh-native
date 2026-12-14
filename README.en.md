@@ -28,6 +28,8 @@ node scripts/install.mjs --target both
 
 The installer backs up changed skill files under `~/.dsh-native-backups/` before replacing them. It keeps an existing `~/.dsh/dispatch-config.json` and creates one from the [example](skill/dsh-native/dispatch-config.example.json) only when missing. It leaves DSH profile files alone. Use `--dry-run` to preview installation changes.
 
+To upgrade, run the same installation commands from the new checkout. The installer checks both destinations before updating either. If `DS_DISPATCH_CONFIG` points at a skill file being replaced, save your config outside the skill directory and change the variable first. Existing pricing, context warnings and credential preferences stay in effect.
+
 ## First dispatch
 
 Ask Claude Code or Codex to “Use dsh-native to check the tests in this project with DeepSeek.” To continue an existing conversation, try “Use DeepSeek to continue the DSH conversation named Cache cost review. Check whether the benchmark covers a cold cache.”
@@ -63,7 +65,7 @@ node skill/dsh-native/ds-task.mjs --session-id session-EXAMPLE --task "Explain t
 - **Check the directory.** An indexed session can supply its own working directory. If DSH cannot infer it, pass the ID and matching `--workdir`. A conflicting directory or a subagent session stops the dispatch.
 - **An explicit ID or title pins the run.** If the session is busy, missing or incompatible, the dispatcher reports the problem and never retries in a different conversation. It leaves the project's current-session pointer unchanged. Use the same ID or title again for the next follow-up.
 - **The session determines the DSH profile.** A session with an agent preset such as `standard` resumes through `sdk-preset` using DSH's JSON-RPC interface. Use DSH 0.3 with preset support. A regular session without a preset uses `headless`. The runtime and profile appear in the summary. The SDK path uses the configured model, rejects interactive approval requests and disables scheduled reminders for the dispatch.
-- **Review permissions before resuming.** On DSH 0.3, omitting `--mode` for a pinned conversation preserves the saved permission preset. The dispatcher refuses a known saved mode that exceeds the configured mode. **An explicit `--mode` may persist in the conversation**, including when you reopen it in Desktop. Use it only if you want that change. A dry run can report `saved` when the exact mode is unavailable.
+- **Review permissions before resuming.** On DSH 0.3, omitting `--mode` for a pinned conversation preserves its saved permissions. The dispatcher checks the log, then the local index if the log lacks a mode. If the saved mode exceeds your configured permissions, or a restricted configuration cannot verify it, a dry run reports `requiresExplicitMode: true`. Dispatch stops until you specify a mode. **An explicit `--mode` may persist in the conversation**, including when you reopen it in Desktop.
 
 ### Ordinary project sessions
 
@@ -192,7 +194,7 @@ node --test
 node scripts/smoke-desktop.mjs
 ```
 
-**Windows, DSH Desktop 0.3.0-rc.2.** Live model tests covered creating and resuming headless sessions and using Bili. The `sdk-preset` tests used a mock model. Testing is still pending for macOS, compression during long live tasks and Desktop refresh after external writes.
+**Windows, DSH Desktop 0.3.0-rc.2.** Live model tests covered creating and resuming headless sessions and using Bili. In two separate `sdk-preset` trials the installed Claude Code and Codex skill scripts resumed a read-only `standard` conversation and recalled the expected codes. The trials covered ID and exact-title selection. Natural-language triggering in the host applications, macOS 0.3, long live task compression and Desktop refresh after external writes remain unverified.
 
 The offline smoke test runs the bundled CLI in a temporary home against a mock model on `127.0.0.1`. It creates a `standard` session via the SDK, resumes by ID, then creates a separate headless conversation and resumes it by ID and by generated title. For each profile, a second process attempts to resume a locked conversation. The test checks that it reports the lock and sends no extra prompt. It also checks the history and reply on the wire, a synthetic DSH skill in both profiles and `deepseek-flash` with `max` effort.
 

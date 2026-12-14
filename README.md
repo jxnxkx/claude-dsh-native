@@ -2,6 +2,8 @@
 
 [English](README.en.md) | 中文
 
+[v0.2.0 更新与升级说明](CHANGELOG.md) · [macOS 0.3 验证步骤](#macos)
+
 > 在 Claude Code 或 Codex 中，让本机 DeepSeek Harness 执行任务，按目录、对话标题或 ID 接续，汇总工具调用、Token 用量和费用估算。
 
 这是一个非官方项目。Windows 上优先使用 [DeepSeek Harness Desktop](https://github.com/deepseek-ai/deepseek-harness) 随附的命令行程序。普通派发走 `headless`，已有桌面预设的对话走 `sdk-preset`。两者各自启动进程，使用相同的 DSH 用户数据目录。
@@ -58,6 +60,8 @@ node scripts/install.mjs --target both
 
 用 `--target claude`（默认）安装到 `~/.claude/skills/dsh-native/`，用 `--target codex` 安装到 `~/.agents/skills/dsh-native/`。也可传单个技能父目录。安装器把将被替换的文件备份到 `~/.dsh-native-backups/`，保留已有 `dispatch-config.json`，只在缺失时创建默认配置。它不会安装 DSH 插件或修改 Profile。
 
+从旧版升级时，在新版源码目录重复运行上面的安装命令即可。双端安装会先检查两个目标。如果 `DS_DISPATCH_CONFIG` 指向即将被替换的技能文件，请先把配置另存到技能目录外并更新该变量。旧配置中的价格、`contextWarnTokens`、凭据复用和权限设置都将保留。
+
 下面的示例从仓库根目录运行。安装后也可换成对应的技能目录。
 
 ```bash
@@ -75,7 +79,8 @@ node skill/dsh-native/ds-task.mjs --runtime desktop --workdir ./my-project --tas
 - Windows 直接用 `dsh.cmd` 对应的 Electron 程序、Node 模式和内置 `cli.js` 参数，不经过命令解释器。桌面更新后下次调用会重新探测。macOS 仅在检测到匹配的应用布局时使用内置运行时，Linux 使用独立 CLI。
 - `--dry-run` 输出选择的运行时、Profile、工作目录、会话 ID、权限和插件登记状态，不启动任务。`--list-sessions` 只输出本机索引里的会话元数据。可用 `--workdir` 限定项目，避免展示无关项目的标题。
 - `--session-title` 精确匹配本地会话索引。标题尚未入索引、改过名或同名时，用 `--session-id`。能确定目录就无需再传 `--workdir`。明确指定标题或 ID 时，写入锁冲突、目录不符、会话不存在、子会话等情况均停止。不会悄悄新开，也不改项目的默认会话。
-- DSH 0.3 的 `headless` 无法直接恢复带 Agent 预设的会话。这时脚本通过 `sdk-preset` 的 `session/resume` 恢复原 ID，核对目录后才发送任务。需要配置 `agent.provider` 和 `agent.model`。DSH 会记录模型选择，显式 `--mode` 也可能持久改变会话权限。默认保留指定会话既有权限，若发现权限超出派发配置则要求显式选择。新建任务和按项目自动接续按派发配置运行。
+- DSH 0.3 的 `headless` 无法直接恢复带 Agent 预设的会话。这时脚本通过 `sdk-preset` 的 `session/resume` 恢复原 ID，核对目录后才发送任务。需要配置 `agent.provider` 和 `agent.model`。DSH 会记录模型选择。
+- 指定会话默认沿用已保存的权限。预检会先核对会话日志，缺少权限事件时再看本地索引。若权限超过派发配置，或在受限配置下无法核实权限，`requiresExplicitMode` 为 `true`，脚本会在发送任务前停止。确认权限后可显式指定 `--mode read-only` 等选项。**显式选择可能持久改变原会话权限**。新建任务和按目录自动接续使用派发配置。
 - `maxToolLines: 40` 只截短屏幕上的工具清单，日志仍保留。工具数量、接续次数和 20 万 Token 这三个数值都不会触发脚本切换会话。模型窗口、原生压缩和实际费用仍受 DSH 与模型限制。
 
 ### Skills 和 Bili Context
@@ -108,17 +113,18 @@ node skill/dsh-native/ds-task.mjs --session-id session-EXAMPLE --task "继续核
 
 ### macOS
 
-实测环境：macOS 26（Apple Silicon，APFS 默认不区分大小写）。
+Desktop 0.3 的 macOS 真机兼容性待验证。默认探测位置是 `/Applications/DeepSeek Harness.app`。在解压后的项目根目录运行以下命令，可单独验证 Desktop 内置入口，避免自动回退到 npm 版影响判断。
 
 ```bash
-brew install node@24                      # keg-only，不会自动加进 PATH
-export PATH="/opt/homebrew/opt/node@24/bin:$PATH"   # 想让终端默认用它，可写进 ~/.zprofile
-npm install -g @deepseek-ai/dsh
-git clone https://github.com/jxnxkx/claude-dsh-native.git
-cd claude-dsh-native
-node scripts/install.mjs
-node ~/.claude/skills/dsh-native/open-desktop.mjs --create-shortcut
+node --version
+node --test
+node skill/dsh-native/ds-task.mjs --runtime desktop --new-session --dry-run
+node scripts/smoke-desktop.mjs
 ```
+
+预检应显示 `runtime` 为 `desktop` 和对应的内置版本。集成测试会在临时目录安装两份 Skill，使用本机模拟模型核对接续和会话锁。若已安装可信的 Bili Context，可选跑 `node scripts/smoke-desktop.mjs --with-bili`，额外核对折叠摘要。记录操作系统、芯片、Node、DSH 和测试结果即可。
+
+以下为旧版 DSH 0.2.1-rc.3 在 macOS 26（Apple Silicon）上的使用经验。若使用 Homebrew 安装 Node 24，可运行 `brew install node@24`，并把 `$(brew --prefix node@24)/bin` 加入 PATH。安装 Skill 后可运行 `node ~/.claude/skills/dsh-native/open-desktop.mjs --create-shortcut` 创建启动入口。
 
 - **Node 版本**：dsh 在 Node 22.19 以下会**不输出任何内容、直接 exit 0**。如果 PATH 里更早出现的是旧 Node（比如官方安装包放在 `/usr/local/bin` 的 22.16，排在 Homebrew 前面），Claude Code 运行 `node ds-task.mjs` 时用的就是它。脚本会自动换用 `DSH_NODE` 环境变量、配置里的 `nodePath`，或者 PATH / `/opt/homebrew/opt/node@24/bin/node` 等常见位置里 22.19 以上的 Node 去跑 dsh（优先选 Homebrew 的 `opt/` 稳定链接，`brew upgrade` 后不会失效）；都找不到时报错，不会假装成功。
 - **启动入口**：`--create-shortcut` 在 `~/Applications` 生成「DeepSeek Harness（含派发会话）.app」（用 `osacompile` 生成的小程序，图标借用 Desktop 的），可以从启动台、Spotlight 打开，或拖进 Dock。`--shortcut-dir ~/Desktop` 可以改放到桌面。它记录的是生成时的 Node 和脚本绝对路径，挪动 skill 目录后重新生成一次即可。
@@ -156,7 +162,7 @@ node ~/.claude/skills/dsh-native/open-desktop.mjs --create-shortcut
 | 字段 | 默认 | 说明 |
 | --- | --- | --- |
 | `lang` | `zh` | 输出语言，`zh` 或 `en` |
-| `permissionMode` | `workspace-write` | 默认权限，`--mode` 可临时覆盖 |
+| `permissionMode` | `workspace-write` | 新任务和按目录派发的默认权限。DSH 0.3 可能在会话中保存显式传入的 `--mode`。 |
 | `agent` | `{"provider":"deepseek-official","model":"deepseek-flash","reasoningEffort":"max"}` | 写进每次运行的 `--patch`，**整体替换** headless profile 里 `agent-default-model` 的配置；思考强度可选 `off / low / high / max`。设为 `null` 时 headless 沿用 Profile，sdk-preset 需显式指定 provider 和 model |
 | `reuseSavedCredentials` | `false` | 见上一节 |
 | `maxToolLines` | `40` | 汇总里列出的工具调用条数 |
@@ -241,7 +247,7 @@ Desktop 的位置默认是：Windows `%LOCALAPPDATA%\Programs\DeepSeek Harness\D
 
 - Windows，Desktop 内置 dsh 0.3.0-rc.2，系统 Node 24.15。使用临时目录和本机模拟模型验证普通会话、带标准预设会话、中文标题、ID、历史内容、技能发现和 max 请求参数。两个 Profile 都通过了跨进程写入锁测试，第二个进程提示锁冲突且没有发出额外的模型请求。
 - 可选的 `--with-bili` 测试运行已安装的 billion-context 0.1.219 临时副本，在两个 Profile 检查工具注册。headless 只在第一次派发显式开启 Bili，后续按 ID 和中文标题接续。模拟模型调用 `compress` 后，新进程的请求仍保留摘要和近期消息，旧原文消失。
-- 2026-12-15，Claude Code 在 Windows 上用 `2bd1991` 和 Desktop `0.3.0-rc.2` 验证了真实模型的 headless 新开、接续及启用 Bili。带预设的 `sdk-preset` 仅使用模拟模型测试。真实长任务何时主动折叠、能节省多少费用尚未验证。
+- 2026-12-15，Windows Desktop `0.3.0-rc.2` 真实模型测试覆盖 headless 新开、接续和 Bili。另用 `sdk-preset` 创建两条独立的 `standard` 测试会话，分别从临时安装的 Claude Code 和 Codex Skill 路径按 ID、标题接续。两端均在原 ID 上正确取回校验词，且保留只读权限。测试直接运行已安装的脚本，未覆盖两个客户端界面的自然语言触发。真实长任务的主动折叠时机和节省金额待验证。
 
 较早版本的实测记录如下。
 
@@ -264,4 +270,4 @@ node scripts/smoke-desktop.mjs --with-bili
 
 ## 许可证
 
-[MIT](LICENSE)。本项目与 DeepSeek、Anthropic 无关。
+[MIT](LICENSE)。本项目与 DeepSeek、Anthropic、OpenAI 无隶属关系。
