@@ -183,6 +183,47 @@ test('a saved desktop session with broader permissions is stopped before resumin
   assert.equal(fs.existsSync(path.join(f.home,'dispatch-logs')),false);
 });
 
+test('restricted dispatch checks projected permissions before a pinned resume without a local log', t => {
+  const f = fixture(t);
+  fs.writeFileSync(f.bin, fakeRunner);
+  fs.writeFileSync(f.env.DS_DISPATCH_CONFIG, JSON.stringify({ permissionMode: 'read-only' }));
+  const cache = path.join(f.home, 'storages', 'session_projcache', 'sessions');
+  for (const preset of [null, 'standard']) {
+    for (const sandbox of ['danger-full-access', undefined, 'read-only']) {
+      const rows = { agentPreset: { val: preset }, permissions: { val: { sandbox } } };
+      fs.writeFileSync(path.join(cache, 'remote.json'), JSON.stringify({ record: { identity: { cwd: f.cwd }, rows } }));
+      const args = ['--session-id', 'remote'];
+      const info = JSON.parse(f.run(...args, '--dry-run').stdout);
+      assert.equal(info.permissionMode, sandbox ?? 'saved');
+      assert.equal(info.requiresExplicitMode, sandbox !== 'read-only');
+      if (info.requiresExplicitMode) {
+        const r = f.run(...args, '--task', 'inspect');
+        assert.equal(r.status, 2);
+        assert.match(r.stderr, /Set --mode explicitly/);
+      }
+    }
+  }
+  assert.equal(fs.existsSync(path.join(f.cwd, 'calls')), false);
+  assert.equal(fs.existsSync(path.join(f.home, 'dispatch-logs')), false);
+});
+
+test('a versionless DSH_BIN gets the requested mode even when resuming a broader saved session', t => {
+  const f = fixture(t);
+  fs.writeFileSync(f.bin, fakeRunner);
+  const dir = path.join(f.home, 'sessions', 'wide');
+  fs.mkdirSync(dir, { recursive: true });
+  fs.writeFileSync(path.join(dir, 'session.v4.jsonl'), [
+    { type: 'session', id: 'wide', cwd: f.cwd },
+    { type: 'sandbox/mode', data: { mode: 'danger-full-access' } },
+  ].map(x => JSON.stringify(x)).join('\n'));
+  const r = f.run('--session-id', 'wide', '--mode', 'read-only', '--task', 'inspect');
+  assert.equal(r.status, 0, r.stderr);
+  const [call] = f.calls();
+  const pos = call.args.indexOf('--permission-mode');
+  assert.ok(pos >= 0);
+  assert.equal(call.args[pos + 1], 'read-only');
+});
+
 test('Bili is opt-in and an explicit skip overrides a true config without changing it on preview', t => {
   const f = fixture(t);
   fs.writeFileSync(f.bin, fakeRunner);
@@ -200,7 +241,7 @@ test('a flag overrides a saved choice only after success with the requested ID',
   fs.writeFileSync(f.bin, fakeRunner);
   fs.writeFileSync(f.env.DS_DISPATCH_CONFIG, JSON.stringify({ lang: 'en' }));
   saveBiliChoice(f.home, 'foo', true);
-  const opts = ['--workdir', f.cwd, '--session-id', 'foo', '--no-bili-overlay'];
+  const opts = ['--workdir', f.cwd, '--session-id', 'foo', '--mode', 'read-only', '--no-bili-overlay'];
   const preview = () => JSON.parse(f.run(...opts, '--dry-run').stdout);
   assert.equal(preview().biliSource, 'flag');
   assert.equal(preview().biliChange, true);

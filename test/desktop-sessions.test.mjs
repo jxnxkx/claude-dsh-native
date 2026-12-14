@@ -132,3 +132,38 @@ test('a preset session can move to a new directory and keep a saved sandbox', t 
   assert.equal(result.sandbox, 'read-only');
   assert.throws(() => resolveDesktopSession({ home, id: 'session-moved', workDir: project }), /another directory/);
 });
+
+test('a custom log root can leave only the saved sandbox projections for both profiles', t => {
+  const { home, project, write } = fixture(t);
+  const mode = 'danger-full-access';
+  const permissions = { val: { preset: mode, sandbox: mode, approval: 'never', seeded: false } };
+  const sandboxMode = { val: mode };
+  write('desktop', project, 'Desktop', { agentPreset: { val: 'standard' }, permissions, sandboxMode });
+  write('headless', project, 'Headless', { sandboxMode });
+  write('partial', project, 'Partial', { permissions });
+  assert.equal(resolveDesktopSession({ home, title: 'Desktop' }).sandbox, mode);
+  assert.equal(resolveDesktopSession({ home, id: 'headless' }).sandbox, mode);
+  assert.equal(resolveDesktopSession({ home, id: 'partial' }).sandbox, mode);
+});
+
+test('conflicting or malformed permissions remain unknown until a valid log event resolves them', t => {
+  const { home, project, write, log } = fixture(t);
+  const id = 'disputed';
+  const sandbox = () => resolveDesktopSession({ home, id }).sandbox;
+  write(id, project, 'Title', { permissions: { val: { preset: 'read-only' } } });
+  assert.equal(sandbox(), undefined);
+  write(id, project, 'Title', { sandboxMode: { val: 'custom' } });
+  assert.equal(sandbox(), undefined);
+  write(id, project, 'Title', {
+    permissions: { val: { sandbox: 'read-only' } }, sandboxMode: { val: 'danger-full-access' },
+  });
+  assert.equal(sandbox(), undefined);
+  write(id, project, 'Title', { sandboxMode: { val: 'read-only' } });
+  log(id, {}, []);
+  assert.equal(sandbox(), 'read-only');
+  const event = mode => ({ type: 'sandbox/mode', data: { mode } });
+  log(id, {}, [event('workspace-write'), event('danger-full-access')], true);
+  assert.equal(sandbox(), 'danger-full-access');
+  log(id, {}, [event('read-only'), event('unknown-future-mode')], true);
+  assert.equal(sandbox(), undefined);
+});

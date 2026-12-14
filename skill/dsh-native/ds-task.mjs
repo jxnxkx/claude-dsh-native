@@ -17,14 +17,14 @@ import { parseArgs } from 'node:util';
 import { fileURLToPath } from 'node:url';
 import { dshHome, sessionUsage } from './session-usage.mjs';
 import { resolveRuntime } from './runtime.mjs';
-import { listDesktopSessions, resolveDesktopSession } from './desktop-sessions.mjs';
+import { listDesktopSessions, resolveDesktopSession, PERMISSION_MODES } from './desktop-sessions.mjs';
 import { buildBiliOverlay, resolveBiliChoice, saveBiliChoice } from './bili.mjs';
 import { isSessionLocked, isSessionMissing, lockHint } from './session-lock.mjs';
 import { runPreset } from './sdk-session.mjs';
 import { queueAttach } from './attach-workspaces.mjs';
 export { findDshBin, findDshNode, nodeSupportsDsh, stableNodePath } from './runtime.mjs';
 
-export const PERMISSION_MODES = ['read-only', 'workspace-write', 'danger-full-access'];
+export { PERMISSION_MODES };
 
 export const DEFAULT_CONFIG = {
   lang: 'zh',
@@ -250,7 +250,9 @@ function runDsh({ runtime, sid, workDir, text, mode, explicitMode, patchFile, ev
   args.push('--json');
   if (sid) args.push('--session-id', sid);
   // 0.3 sessions persist their permission preset. An explicit mode must override it.
-  if (explicitMode && runtime.version && !/^0\.[012]\./.test(runtime.version)) args.push('--permission-mode', mode);
+  // A DSH_BIN wrapper may hide the version. Forward the explicit restriction
+  // even then so a saved session cannot silently retain broader permissions.
+  if (explicitMode && !/^0\.[012]\./.test(runtime.version ?? '')) args.push('--permission-mode', mode);
   args.push('-');
   return new Promise((resolve, reject) => {
     const child = spawn(runtime.command, args, {
@@ -349,6 +351,9 @@ async function main() {
   // default (possibly danger-full-access) to a Desktop conversation on resume.
   const saved = pinned && !opts.mode && !/^0\.[012]\./.test(runtime.version ?? '');
   const effectiveMode = saved ? (selected?.sandbox ?? 'saved') : mode;
+  const requiresExplicitMode = saved && (selected.sandbox
+    ? PERMISSION_MODES.indexOf(selected.sandbox) > PERMISSION_MODES.indexOf(mode)
+    : mode !== 'danger-full-access');
   if (opts['with-bili'] && opts['no-bili-overlay']) return usage('choose --with-bili or --no-bili-overlay');
   const biliFlag = opts['no-bili-overlay'] ? false : opts['with-bili'];
   const home = dshHome();
@@ -368,15 +373,17 @@ async function main() {
   if (opts['dry-run']) {
     console.log(JSON.stringify({
       runtime: runtime.kind, version: runtime.version ?? null, command: runtime.command, profile, workDir,
-      sessionId: target ?? null, agentPreset: selected?.agentPreset ?? null, permissionMode: effectiveMode,
+      sessionId: target ?? null, agentPreset: selected?.agentPreset ?? null, permissionMode: effectiveMode, requiresExplicitMode,
       agent: cfg.agent && { provider: cfg.agent.provider, model: cfg.agent.model, reasoningEffort: cfg.agent.reasoningEffort },
       reuseSavedCredentials: cfg.reuseSavedCredentials, contextWarnTokens: cfg.contextWarnTokens,
       maxToolLines, ...bili.choice, billionContext: { desktop: biliStatus('desktop'), [profile]: bili.plugin },
     }, null, 2));
     return 0;
   }
-  if (saved && selected?.sandbox && PERMISSION_MODES.indexOf(selected.sandbox) > PERMISSION_MODES.indexOf(mode)) {
-    return usage('Saved session permissions exceed the configured mode. Set --mode explicitly to change the saved preset.');
+  if (requiresExplicitMode) {
+    const why = selected.sandbox ? 'Saved session permissions exceed the configured mode.'
+      : 'Cannot verify saved session permissions against the configured mode.';
+    return usage(why + ' Set --mode explicitly to change the saved preset.');
   }
   if (profile === 'sdk-preset' && /^0\.[012]\./.test(runtime.version ?? '')) {
     return usage('This session needs sdk-preset. Use --runtime desktop with DSH 0.3 or later.');

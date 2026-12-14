@@ -39,11 +39,14 @@ function checkPath(file) {
   }
 }
 
-function install(dest, dryRun) {
+function planInstall(dest, activeConfig) {
   const changed = [];
   const replaced = [];
   for (const name of fs.readdirSync(src)) {
     const file = path.join(dest, name);
+    if (path.relative(activeConfig, file) === '') {
+      throw new Error('dispatch config conflicts with an installed skill file. Move DS_DISPATCH_CONFIG outside the skill: ' + cfg);
+    }
     const stat = fs.lstatSync(file, { throwIfNoEntry: false });
     if (stat) {
       if (!stat.isFile()) throw new Error('expected a regular file: ' + file);
@@ -53,6 +56,10 @@ function install(dest, dryRun) {
     }
     changed.push(name);
   }
+  return { dest, changed, replaced };
+}
+
+function install({ dest, changed, replaced }, dryRun) {
   if (!changed.length) return console.log('skill unchanged: ' + dest);
 
   if (replaced.length) {
@@ -89,15 +96,18 @@ function main() {
   }
   if (!['claude', 'codex', 'both'].includes(target)) throw new Error('expected --target claude|codex|both');
   const dirs = positionals.length ? positionals : target === 'both' ? Object.values(roots) : [roots[target]];
-  const destinations = dirs.map((dir) => path.resolve(dir, 'dsh-native'));
+  // Resolve linked skill roots once, then preflight both agents before replacing any files.
+  const destinations = new Set(dirs.map(dir => realDestination(path.resolve(dir, 'dsh-native'))));
   const dryRun = values['dry-run'];
   destinations.forEach(checkPath);
   if (!fs.existsSync(cfg)) checkPath(cfg);
+  const activeConfig = realDestination(cfg);
+  const plans = Array.from(destinations, dest => planInstall(dest, activeConfig));
   const [major, minor] = process.versions.node.split('.').map(Number);
   if (major < 22 || (major === 22 && minor < 19)) {
     console.warn('warning: this dispatch skill requires Node 22.19+');
   }
-  for (const dest of destinations) install(dest, dryRun);
+  for (const plan of plans) install(plan, dryRun);
   if (fs.existsSync(cfg)) return console.log('config kept: ' + cfg);
   if (dryRun) return console.log('would create config: ' + cfg);
   fs.mkdirSync(path.dirname(cfg), { recursive: true });

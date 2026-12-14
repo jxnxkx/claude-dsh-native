@@ -196,7 +196,7 @@ export async function cli(argv, deps = {}) {
   return r.errors.some((e) => e.startsWith('workspace.json')) ? 1 : 0;
 }
 
-if (process.argv[1] && fileURLToPath(import.meta.url) === fs.realpathSync(process.argv[1])) {
+if (process.argv[1] && process.argv[1] !== '-' && fileURLToPath(import.meta.url) === fs.realpathSync(process.argv[1])) {
   cli(process.argv.slice(2)).then(
     (code) => { process.exitCode = code; },
     (e) => { process.stderr.write(`attach-workspaces: ${e.message}\n`); process.exitCode = 1; },

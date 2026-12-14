@@ -7,6 +7,17 @@ import { dshHome, findLog, decompressFrames } from './session-usage.mjs';
 const validId = (id) => typeof id === 'string' && /^\w[\w-]*$/.test(id);
 const absolute = (p) => typeof p === 'string' && path.isAbsolute(p) ? p : undefined;
 const text = (v) => typeof v === 'string' && v.trim() ? v.trim() : undefined;
+export const PERMISSION_MODES = ['read-only', 'workspace-write', 'danger-full-access'];
+const sandboxMode = (v) => PERMISSION_MODES.includes(v) ? v : undefined;
+
+// Both DSH 0.3 projections fold sandbox/mode. A preset name alone need not
+// describe the effective sandbox. Conflicting projections require an explicit mode.
+function cachedSandbox(rows) {
+  const permissions = rows.permissions?.val?.sandbox;
+  const sandbox = rows.sandboxMode?.val;
+  if (permissions != null && sandbox != null && permissions !== sandbox) return undefined;
+  return sandboxMode(permissions ?? sandbox);
+}
 
 function canonical(dir) {
   try { return fs.realpathSync.native(dir); } catch { return path.resolve(dir); }
@@ -58,7 +69,7 @@ function sessionIndex(home, onlyId) {
     const title = text(rows.title?.val) ?? text(rows.titleSnapshot?.val?.title);
     const agentPreset = text(rows.agentPreset?.val) ?? null;
     const origin = rows.subagent?.val?.identity ? 'subagent' : undefined;
-    index.set(sessionId, { sessionId, workDir, title, agentPreset, origin });
+    index.set(sessionId, { sessionId, workDir, title, agentPreset, origin, sandbox: cachedSandbox(rows) });
   }
   return index;
 }
@@ -76,13 +87,13 @@ function verifyLog(file, selected) {
   }
   const result = {
     sessionId: selected.sessionId, workDir: absolute(header.cwd), origin: header.origin,
-    agentPreset: text(header.agentPreset) ?? null,
+    agentPreset: text(header.agentPreset) ?? null, sandbox: selected.sandbox,
   };
   for (const line of lines) {
     if (!/"type"\s*:\s*"(?:session\/title|agent-preset\/selected|sandbox\/mode|workspace-root\/change)"/.test(line)) continue;
     let event;
     try { event = JSON.parse(line); } catch { continue; }
-    if (event.type === 'sandbox/mode') result.sandbox = text(event.data?.mode);
+    if (event.type === 'sandbox/mode') result.sandbox = sandboxMode(event.data?.mode);
     if (event.type === 'workspace-root/change') result.currentDir = absolute(event.data?.cwd);
     if (event.type === 'session/title') result.title = text(event.data?.title);
     if (event.type === 'agent-preset/selected') result.agentPreset = text(event.data?.agentPreset) ?? null;

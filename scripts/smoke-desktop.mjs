@@ -18,7 +18,8 @@ import { openSdk } from '../skill/dsh-native/sdk-session.mjs';
 
 const withBili = process.argv.includes('--with-bili');
 const sourceModules = path.join(process.env.DSH_HOME || path.join(os.homedir(), '.dsh'), 'profiles', 'desktop', 'node_modules');
-const dispatch = fileURLToPath(new URL('../skill/dsh-native/ds-task.mjs', import.meta.url));
+const installer = fileURLToPath(new URL('./install.mjs', import.meta.url));
+const exec = promisify(execFile);
 const desktop = { path: desktopDefaults().path };
 const agent = { provider: 'deepseek-official', model: 'deepseek-flash', reasoningEffort: 'max' };
 const title = '本机演示对话';
@@ -116,12 +117,35 @@ const home = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-d
 const workDir = path.join(home, '测试 project');
 const stderrPath = path.join(home, 'sdk.log');
 const sessionId = 'session-' + randomUUID();
+const claude = path.join(home, '.claude', 'skills', 'dsh-native', 'ds-task.mjs');
+const codex = path.join(home, '.agents', 'skills', 'dsh-native', 'ds-task.mjs');
+
+// Run the installed copies as separate processes. Both must use the same DSH
+// state even though the skill files live in different host directories.
+async function installBoth() {
+  await exec(process.execPath, [installer, '--target', 'both'], { cwd: workDir, windowsHide: true, timeout: 10000 });
+  assert.ok(fs.statSync(claude).isFile() && fs.statSync(codex).isFile());
+  assert.ok(!fs.existsSync(path.join(home, '.dsh-native-backups')));
+  const file = path.join(home, '.dsh', 'dispatch-config.json');
+  const defaults = JSON.parse(fs.readFileSync(file, 'utf8'));
+  assert.deepEqual(defaults.agent, agent);
+  assert.equal(defaults.runtime, 'auto');
+  fs.writeFileSync(file, JSON.stringify({ ...defaults, desktop, attachToWorkspaces: false }));
+  for (const entry of [claude, codex]) {
+    const { stdout } = await exec(process.execPath, [entry, '--dry-run', '--workdir', workDir], {
+      cwd: workDir, windowsHide: true, timeout: 15000,
+    });
+    assert.equal(JSON.parse(stdout).runtime, 'desktop');
+  }
+  assert.equal(requests.length, 0);
+  console.log('OK: both installed skill copies auto-selected Desktop without a model request');
+}
 
 async function expectLock(id, profile) {
   const count = requests.length;
-  const args = [dispatch, '--runtime', 'desktop', '--workdir', workDir, '--session-id', id,
+  const args = [claude, '--runtime', 'desktop', '--workdir', workDir, '--session-id', id,
     '--no-bili-overlay', '--task', 'HEADLESS_MUST_NOT_RUN'];
-  await assert.rejects(promisify(execFile)(process.execPath, args, { cwd: workDir, windowsHide: true, timeout: 30000 }), e => {
+  await assert.rejects(exec(process.execPath, args, { cwd: workDir, windowsHide: true, timeout: 30000 }), e => {
     assert.equal(e.code, 1, e.stderr);
     assert.ok(e.stdout.includes(' / ' + profile), e.stdout);
     assert.match(e.stdout, /会话写入锁被占用.*原会话 ID 重试/);
@@ -152,8 +176,8 @@ async function seed(runtime) {
   console.log('OK: sdk-preset created a standard session via the local mock');
 }
 
-async function run(task, id, byTitle = false) {
-  const args = [dispatch, '--runtime', 'desktop', '--mode', 'read-only', '--task', task];
+async function run(entry, task, id, byTitle = false) {
+  const args = [entry, '--mode', 'read-only', '--task', task];
   // Set the choice only on the first dispatch into each conversation.
   if (withBili && (!id || task === 'PRESET_SECOND')) args.push('--with-bili');
   if (byTitle) args.push('--session-title', title);
@@ -161,7 +185,8 @@ async function run(task, id, byTitle = false) {
     args.push('--workdir', workDir);
     if (id) args.push('--session-id', id);
   }
-  const { stdout } = await promisify(execFile)(process.execPath, args, { cwd: workDir, windowsHide: true, timeout: 45000 });
+  const { stdout } = await exec(process.execPath, args, { cwd: workDir, windowsHide: true, timeout: 45000 });
+  assert.match(stdout, /DSH: desktop /);
   assert.ok(stdout.includes('MOCK_REPLY_' + requests.length), stdout);
   if (id) assert.ok(stdout.includes(id), stdout);
   return stdout;
@@ -186,18 +211,18 @@ try {
     HTTP_PROXY: url, HTTPS_PROXY: url, NO_PROXY: '127.0.0.1', NODE_USE_ENV_PROXY: '1',
   };
   if (withBili) stageBili(dsh, url);
-  fs.writeFileSync(path.join(dsh, 'dispatch-config.json'), JSON.stringify({ agent, desktop, attachToWorkspaces: false }));
+  await installBoth();
   const runtime = resolveRuntime({ desktop }, 'desktop');
   console.log('Desktop ' + runtime.version + ' / local mock ' + url);
   await seed(runtime);
-  await run('PRESET_SECOND', sessionId);
+  await run(claude, 'PRESET_SECOND', sessionId);
   assert.equal(requests.length, 2);
   assert.match(JSON.stringify(requests[1].messages), /PRESET_FIRST.*MOCK_REPLY_1.*PRESET_SECOND/);
   console.log('OK: explicit session ID preserved the preset and its history');
-  const first = await run('HEADLESS_FIRST');
+  const first = await run(claude, 'HEADLESS_FIRST');
   const id = first.match(/session-[\w-]+/)?.[0];
   assert.ok(id && id !== sessionId, first);
-  const pending = run('HEADLESS_SECOND', id);
+  const pending = run(codex, 'HEADLESS_SECOND', id);
   try {
     await Promise.race([headlessReady.promise, pending]);
     await expectLock(id, 'headless');
@@ -210,13 +235,13 @@ try {
   assert.doesNotMatch(JSON.stringify(requests[3].messages), /PRESET_FIRST/);
   console.log('OK: headless session resumed independently with its own history');
   assert.equal(resolveDesktopSession({ id }).title, title);
-  await run('HEADLESS_THIRD', id, true);
+  await run(claude, 'HEADLESS_THIRD', id, true);
   assert.equal(requests.length, 5);
   assert.match(JSON.stringify(requests[4].messages), /HEADLESS_SECOND.*MOCK_REPLY_4.*HEADLESS_THIRD/);
-  console.log('OK: exact generated title resumed the same ID without an explicit directory');
+  console.log('OK: Claude Code to Codex to Claude Code preserved the ID and history across the two skill copies');
   if (withBili) {
-    await run('HEADLESS_COMPRESS', id);
-    await run('HEADLESS_VERIFY', id);
+    await run(codex, 'HEADLESS_COMPRESS', id);
+    await run(claude, 'HEADLESS_VERIFY', id);
     assert.equal(requests.length, 8);
     for (const body of requests.slice(1)) {
       assert.ok(body.tools.some(t => t.name === 'compress') && body.tools.some(t => t.name === 'decompress'));
@@ -229,7 +254,7 @@ try {
       assert.match(messages, /TAIL_UNCHANGED/);
     }
     console.log('OK: ID and title reused Bili without a flag and kept the summary across CLI invocations');
-    await run('PRESET_THIRD', sessionId);
+    await run(codex, 'PRESET_THIRD', sessionId);
     assert.equal(requests.length, 9);
     assert.match(JSON.stringify(requests[8].messages), /PRESET_SECOND.*MOCK_REPLY_2.*PRESET_THIRD/);
     assert.ok(requests[8].tools.some(t => t.name === 'compress'));
