@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 // Opt-in offline integration test. Real Desktop runner, synthetic sessions, mock model.
 // No installed skill, profile, existing conversation or API key is required.
+import { stageBiliPackage } from './lab/stage-bili.mjs';
 import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
@@ -23,23 +24,8 @@ const exec = promisify(execFile);
 const desktop = { path: desktopDefaults().path };
 const agent = { provider: 'deepseek-official', model: 'deepseek-flash', reasoningEffort: 'max' };
 const title = '本机演示对话';
-// Copy only the installed plugin code into the test home. Do not read real
-// session data, .env, credentials, profile patches, or the user's Bili config.
 function stageBili(dsh, url) {
-  const profile = path.join(dsh, 'profiles', 'desktop');
-  const source = path.join(sourceModules, 'billion-context');
-  const target = path.join(profile, 'node_modules', 'billion-context');
-  const { version } = JSON.parse(fs.readFileSync(path.join(source, 'package.json'), 'utf8'));
-  fs.mkdirSync(target, { recursive: true });
-  for (const part of ['package.json', 'dsh.bundle.patch.yml', 'dist']) {
-    fs.cpSync(path.join(source, part), path.join(target, part), { recursive: true });
-  }
-  const zod = path.join(sourceModules, 'zod');
-  if (fs.existsSync(zod)) fs.cpSync(zod, path.join(profile, 'node_modules', 'zod'), { recursive: true });
-  fs.writeFileSync(path.join(profile, 'package.json'), JSON.stringify({
-    dependencies: { 'billion-context': version },
-    dsh: { profile: { bundles: ['@deepseek-ai/dsh-base', '@deepseek-ai/dsh-web-app', 'billion-context'] } },
-  }));
+  const version = stageBiliPackage(dsh, sourceModules);
   Object.assign(process.env, {
     XDG_CONFIG_HOME: path.join(home, 'config'), XDG_DATA_HOME: path.join(home, 'data'),
     XDG_STATE_HOME: path.join(home, 'state'), XDG_CACHE_HOME: path.join(home, 'cache'),
