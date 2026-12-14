@@ -1,7 +1,7 @@
 #!/usr/bin/env node
-// Dispatch one task to DeepSeek Harness (`dsh --profile headless --json`), wait for it, and summarize.
+// Dispatch one task over headless JSON or resume a Desktop preset over SDK JSON-RPC.
 // By default the task continues the work directory's "current session", so DeepSeek remembers
-// what it already read and did, and the history is served from the provider's prompt cache.
+// what it already read and did. The provider may serve repeated input from its prompt cache.
 //
 //   node ds-task.mjs --workdir <dir> --task-file brief.md      continue the current session (or start one)
 //   node ds-task.mjs --workdir <dir> --task-file brief.md --new-session
@@ -12,25 +12,31 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
-import { spawn, spawnSync, execSync } from 'node:child_process';
+import { spawn } from 'node:child_process';
 import { parseArgs } from 'node:util';
 import { fileURLToPath } from 'node:url';
 import { dshHome, sessionUsage } from './session-usage.mjs';
+import { resolveRuntime } from './runtime.mjs';
+import { listDesktopSessions, resolveDesktopSession } from './desktop-sessions.mjs';
+import { buildBiliOverlay } from './bili.mjs';
+import { runPreset } from './sdk-session.mjs';
 import { queueAttach } from './attach-workspaces.mjs';
+export { findDshBin, findDshNode, nodeSupportsDsh, stableNodePath } from './runtime.mjs';
 
 export const PERMISSION_MODES = ['read-only', 'workspace-write', 'danger-full-access'];
 
 export const DEFAULT_CONFIG = {
   lang: 'zh',
+  runtime: 'auto',
+  withBili: false,
   permissionMode: 'workspace-write',
   // Written into a --patch overlay for each run; set to null to keep whatever the headless profile says.
   agent: { provider: 'deepseek-official', model: 'deepseek-flash', reasoningEffort: 'max' },
   // dsh 0.2.1+ headless ignores the key saved by Desktop/web unless these plugins are re-enabled.
   reuseSavedCredentials: false,
   maxToolLines: 40,
-  // Suggest --new-session once the context passes this many tokens; 0 or null turns the hint off
-  // (e.g. with a context-folding plugin installed).
-  contextWarnTokens: 200000,
+  // Informational only. Neither tokens nor tool counts select a new session.
+  contextWarnTokens: 0,
   // Queue dispatched sessions for open-desktop.mjs, which files them under Desktop's workspaces.
   attachToWorkspaces: true,
   // Node used to run dsh; null = this node if new enough, else a newer one from PATH or common locations.
@@ -69,7 +75,7 @@ const MESSAGES = {
     stderr: '--- stderr（末尾）---',
     answer: '--- DeepSeek 的回答 ---',
     none: '（无）',
-    bigContext: (ctx, limit) => `提示：当前上下文约 ${ctx} tokens，超过 ${limit}。下一个任务如果和之前的工作无关，或者想清空上下文，可以加 --new-session。`,
+    bigContext: (ctx, limit) => `提示：当前上下文约 ${ctx} tokens，超过 ${limit}。仍可接续当前会话。`,
     keyHint: '提示：dsh 没拿到 API Key。设置 DEEPSEEK_API_KEY 环境变量（或 .env），或在配置里打开 reuseSavedCredentials 复用 Desktop/网页版保存的 Key。见 README。',
   },
   en: {
@@ -91,20 +97,29 @@ const MESSAGES = {
     stderr: '--- stderr (tail) ---',
     answer: "--- DeepSeek's answer ---",
     none: '(none)',
-    bigContext: (ctx, limit) => `Hint: the context is now ~${ctx} tokens, over ${limit}. If the next task is unrelated, or you want a clean context, add --new-session.`,
+    bigContext: (ctx, limit) => `Context: ~${ctx} tokens, above ${limit}. This does not change the current session.`,
     keyHint: 'Hint: dsh found no API key. Set DEEPSEEK_API_KEY (environment or .env), or enable reuseSavedCredentials in the config to reuse the key saved by Desktop/web. See README.',
   },
 };
 
-const HELP = `Usage: node ds-task.mjs --workdir <dir> (--task <text> | --task-file <file>) [options]
+const HELP = `Usage: node ds-task.mjs [--workdir <dir>] (--task <text> | --task-file <file>) [options]
+       node ds-task.mjs --list-sessions [--workdir <dir>]
+       node ds-task.mjs --dry-run [options]
 
-  --workdir <dir>        project directory DeepSeek works in (required)
+  --workdir <dir>        project directory (inferred for an indexed session)
+  --runtime <name>       auto (Desktop first), desktop, npm
+  --with-bili            request the Desktop billion-context plugin for this invocation
+  --no-bili-overlay      skip dispatcher's Bili overlay (does not disable an installed bundle)
+  --session-title <text> resume by exact Desktop title. Use an ID for ambiguous titles.
+  --list-sessions        show local titles, IDs, presets and paths without dispatching
+  --dry-run              inspect runtime, session and plugin declarations without dispatching
   --task <text>          task text
   --task-file <file>     task brief file (UTF-8)
   --new-session          start a new session and make it the directory's current session
   --one-off              start a new session without changing the current one (parallel tasks)
   --session-id <id>      resume this session (same workdir as before); current session unchanged
   --mode <mode>          read-only | workspace-write | danger-full-access (default: config, else workspace-write)
+                         DSH 0.3 can persist explicit --mode on a resumed session
   --config <file>        config file (default: $DS_DISPATCH_CONFIG, else ~/.dsh/dispatch-config.json)
   --max-tool-lines <n>   tool calls to list in the summary
   -h, --help             show this help
@@ -127,6 +142,7 @@ export function loadConfig(file) {
     }
   }
   const cfg = { ...DEFAULT_CONFIG, ...user };
+  if (typeof cfg.withBili !== 'boolean') throw new Error('withBili must be true or false');
   cfg.pricing = { ...DEFAULT_CONFIG.pricing, ...(user.pricing || {}) };
   if (user.agent !== undefined) cfg.agent = user.agent;
   return cfg;
@@ -187,73 +203,14 @@ export function estimateCost({ hit, miss, out }, date, pricing) {
   return { peak, hitCost, missCost, outCost, total: hitCost + missCost + outCost, local: zonedParts(date, tz).label, timeZone: tz, checked: pricing.checked };
 }
 
-// ---------- dsh location ----------
-
-const BIN_REL = path.join('@deepseek-ai', 'dsh', 'lib', 'bin.js');
-
-export function findDshBin() {
-  if (process.env.DSH_BIN) {
-    if (fs.existsSync(process.env.DSH_BIN)) return process.env.DSH_BIN;
-    throw new Error(`DSH_BIN points to a missing file: ${process.env.DSH_BIN}`);
-  }
-  const names = process.platform === 'win32' ? ['dsh.cmd', 'dsh.ps1', 'dsh'] : ['dsh'];
-  for (const dir of (process.env.PATH || '').split(path.delimiter).filter(Boolean)) {
-    for (const name of names) {
-      const shim = path.join(dir, name);
-      if (!fs.existsSync(shim)) continue;
-      let real = shim;
-      try { real = fs.realpathSync(shim); } catch { }
-      if (real.endsWith('.js')) return real;
-      // npm prefix layouts: <prefix>/dsh.cmd (Windows) and <prefix>/bin/dsh (Unix)
-      for (const c of [path.join(dir, 'node_modules', BIN_REL), path.join(dir, '..', 'lib', 'node_modules', BIN_REL)]) {
-        if (fs.existsSync(c)) return path.resolve(c);
-      }
-    }
-  }
+// A bundle declaration is a configuration fact, not proof that a request was compressed.
+export function biliStatus(profile, home = dshHome()) {
   try {
-    const root = execSync('npm root -g', { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], windowsHide: true }).trim();
-    const c = path.join(root, BIN_REL);
-    if (fs.existsSync(c)) return c;
-  } catch { }
-  throw new Error('dsh not found on PATH or under `npm root -g`. Install it: npm install -g @deepseek-ai/dsh (or set DSH_BIN to its lib/bin.js)');
-}
-
-// dsh needs Node 22.19+ or 24+; older ones exit 0 without output. Claude Code may run this script with an
-// older `node` that comes first on PATH (e.g. /usr/local/bin ahead of Homebrew's keg-only node@24), so pick a
-// suitable node for dsh: $DSH_NODE > config nodePath > this node > PATH > common install locations.
-export function nodeSupportsDsh(version) {
-  const [major, minor] = String(version).replace(/^v/, '').split('.').map(Number);
-  return major > 22 || (major === 22 && minor >= 19);
-}
-
-const NODE_LOCATIONS = ['/opt/homebrew/opt/node@24/bin/node', '/opt/homebrew/bin/node', '/usr/local/opt/node@24/bin/node', '/usr/local/bin/node'];
-
-// Homebrew's versioned Cellar path disappears on `brew upgrade`; prefer its stable opt/ link.
-export function stableNodePath(p) {
-  const m = /^(.*)\/Cellar\/([^/]+)\/[^/]+\/bin\/node$/.exec(p);
-  const opt = m && `${m[1]}/opt/${m[2]}/bin/node`;
-  return opt && fs.existsSync(opt) ? opt : p;
-}
-
-export function findDshNode(cfg = {}) {
-  const explicit = process.env.DSH_NODE || cfg.nodePath;
-  if (explicit) {
-    if (fs.existsSync(explicit)) return explicit;
-    throw new Error(`${process.env.DSH_NODE ? 'DSH_NODE' : 'nodePath'} points to a missing file: ${explicit}`);
-  }
-  if (nodeSupportsDsh(process.versions.node)) return stableNodePath(process.execPath);
-  const name = process.platform === 'win32' ? 'node.exe' : 'node';
-  const fromPath = (process.env.PATH || '').split(path.delimiter).filter(Boolean).map((d) => path.join(d, name));
-  const seen = new Set([process.execPath]);
-  for (const c of [...fromPath, ...(process.platform === 'win32' ? [] : NODE_LOCATIONS)]) {
-    let real;
-    try { real = fs.realpathSync(c); } catch { continue; }
-    if (seen.has(real)) continue;
-    seen.add(real);
-    const r = spawnSync(real, ['-p', 'process.versions.node'], { encoding: 'utf8', windowsHide: true, timeout: 10000 });
-    if (r.status === 0 && nodeSupportsDsh(r.stdout.trim())) return stableNodePath(real);
-  }
-  throw new Error(`Node ${process.versions.node} is too old for dsh (needs 22.19+ or 24+) and no newer node was found. Install one, or set DSH_NODE / "nodePath" in the config to its path`);
+    const dir = path.join(home, 'profiles', profile);
+    const pkg = JSON.parse(stripBom(fs.readFileSync(path.join(dir, 'package.json'), 'utf8')));
+    if (!pkg.dsh?.profile?.bundles?.includes('billion-context')) return 'not-listed';
+    return fs.existsSync(path.join(dir, 'node_modules', 'billion-context', 'package.json')) ? 'listed' : 'listed-package-missing';
+  } catch (e) { return e.code === 'ENOENT' ? 'profile-not-initialized' : 'unknown'; }
 }
 
 // ---------- session registry ----------
@@ -285,16 +242,18 @@ function saveCurrent(workDir, sid) {
 
 // ---------- running dsh ----------
 
-function runDsh({ node, bin, sid, workDir, text, mode, patchFile, eventsPath, stderrPath }) {
-  const args = [bin, '--profile', 'headless'];
+function runDsh({ runtime, sid, workDir, text, mode, explicitMode, patchFile, eventsPath, stderrPath }) {
+  const args = [...runtime.args, '--profile', 'headless'];
   if (patchFile) args.push('--patch', patchFile);
   args.push('--json');
   if (sid) args.push('--session-id', sid);
+  // 0.3 sessions persist their permission preset. An explicit mode must override it.
+  if (explicitMode && runtime.version && !/^0\.[012]\./.test(runtime.version)) args.push('--permission-mode', mode);
   args.push('-');
   return new Promise((resolve, reject) => {
-    const child = spawn(node, args, {
+    const child = spawn(runtime.command, args, {
       cwd: workDir,
-      env: { ...process.env, DSH_PERMISSION_MODE: mode },
+      env: { ...process.env, ...runtime.env, DSH_PERMISSION_MODE: mode },
       stdio: ['pipe', 'pipe', 'pipe'],
       windowsHide: true,
     });
@@ -339,6 +298,9 @@ async function main() {
       options: {
         workdir: { type: 'string' }, task: { type: 'string' }, 'task-file': { type: 'string' },
         'session-id': { type: 'string' }, 'new-session': { type: 'boolean' }, 'one-off': { type: 'boolean' },
+        'with-bili': { type: 'boolean' }, 'no-bili-overlay': { type: 'boolean' },
+        runtime: { type: 'string' }, 'session-title': { type: 'string' },
+        'dry-run': { type: 'boolean' }, 'list-sessions': { type: 'boolean' },
         mode: { type: 'string' }, config: { type: 'string' }, 'max-tool-lines': { type: 'string' },
         help: { type: 'boolean', short: 'h' },
       },
@@ -347,71 +309,109 @@ async function main() {
     return usage(e.message);
   }
   if (opts.help) { console.log(HELP); return 0; }
-  if (!opts.workdir) return usage('--workdir is required');
-  if (!opts.task === !opts['task-file']) return usage('give exactly one of --task / --task-file');
-  if ([opts['session-id'], opts['new-session'], opts['one-off']].filter(Boolean).length > 1) {
-    return usage('--session-id, --new-session and --one-off are mutually exclusive');
+  const present = k => opts[k] !== undefined;
+  const selectors = ['session-id', 'session-title', 'new-session', 'one-off'];
+  if (selectors.filter(present).length > 1) return usage('choose just one of --session-id, --session-title, --new-session, --one-off');
+  if (present('session-id') && !/^\w[\w-]*$/.test(opts['session-id'])) return usage('bad session id');
+  if (present('session-title') && !opts['session-title'].trim()) return usage('empty session title');
+  if (present('workdir') && !opts.workdir.trim()) return usage('empty workdir');
+  const pinned = present('session-id') || present('session-title');
+  if (opts['list-sessions']) {
+    if (selectors.some(present) || present('task') || present('task-file') || opts['dry-run']) {
+      return usage('--list-sessions accepts an optional --workdir, not a task or a session selector');
+    }
+    console.log(JSON.stringify(listDesktopSessions({ workDir: opts.workdir }), null, 2));
+    return 0;
   }
-  if (opts['session-id'] && !/^[\w-]+$/.test(opts['session-id'])) return usage(`bad session id: ${opts['session-id']}`);
+  if (present('task') && present('task-file')) return usage('choose one of --task / --task-file');
+  if (!opts['dry-run'] && !present('task') && !present('task-file')) return usage('give --task or --task-file');
+  if (!opts.workdir && !pinned && !opts['dry-run']) return usage('--workdir is required for a new or implicit session');
 
   const cfg = loadConfig(configPath(opts.config));
   const M = MESSAGES[cfg.lang] || MESSAGES.zh;
-  const mode = opts.mode || cfg.permissionMode;
+  const mode = opts.mode ?? cfg.permissionMode;
   if (!PERMISSION_MODES.includes(mode)) return usage(`--mode must be one of ${PERMISSION_MODES.join(', ')}`);
   const maxToolLines = Number(opts['max-tool-lines'] ?? cfg.maxToolLines);
-
-  // .native resolves to the on-disk letter case on macOS/Windows, the same canon dsh uses for workspaces.
-  const workDir = fs.realpathSync.native(path.resolve(opts.workdir));
+  const selected = pinned ? resolveDesktopSession({
+    title: opts['session-title'], id: opts['session-id'], workDir: opts.workdir,
+  }) : null;
+  const workDir = fs.realpathSync.native(path.resolve(selected?.workDir || opts.workdir || '.'));
   if (!fs.statSync(workDir).isDirectory()) return usage(`not a directory: ${workDir}`);
+  const runtime = resolveRuntime(cfg, opts.runtime);
+  const profile = selected?.agentPreset ? 'sdk-preset' : 'headless';
+  const implicit = !pinned && !opts['one-off'] && !opts['new-session'];
+  const target = selected?.sessionId ?? (implicit ? readRegistry()[registryKey(workDir)]?.sessionId : null);
+  let how = pinned ? M.howPinned : target ? M.howResume : opts['one-off'] ? M.howOneOff : M.howNew;
+  let updateCurrent = !pinned && !opts['one-off'];
+  // A pinned 0.3 session persists permission overrides. Don't apply a local dispatcher's
+  // default (possibly danger-full-access) to a Desktop conversation on resume.
+  const saved = pinned && !opts.mode && !/^0\.[012]\./.test(runtime.version ?? '');
+  const effectiveMode = saved ? (selected?.sandbox ?? 'saved') : mode;
+  if (opts['with-bili'] && opts['no-bili-overlay']) return usage('choose --with-bili or --no-bili-overlay');
+  const withBili = !opts['no-bili-overlay'] && (opts['with-bili'] || cfg.withBili === true);
+  const overlay = withBili ? buildBiliOverlay({ home: dshHome(), profile, runtime }) : '';
+  if (overlay && !process.env.BILI_SESSIONS_DIR) {
+    runtime.env.BILI_SESSIONS_DIR = path.join(dshHome(), 'dispatch-bili', profile, 'sessions');
+  }
+  const plugin = overlay ? 'desktop-overlay' : biliStatus(profile);
+  if (opts['dry-run']) {
+    console.log(JSON.stringify({
+      runtime: runtime.kind, version: runtime.version ?? null, command: runtime.command, profile, workDir,
+      sessionId: target ?? null, agentPreset: selected?.agentPreset ?? null, permissionMode: effectiveMode,
+      agent: cfg.agent && { provider: cfg.agent.provider, model: cfg.agent.model, reasoningEffort: cfg.agent.reasoningEffort },
+      reuseSavedCredentials: cfg.reuseSavedCredentials, contextWarnTokens: cfg.contextWarnTokens,
+      maxToolLines, billionContext: { desktop: biliStatus('desktop'), [profile]: plugin },
+    }, null, 2));
+    return 0;
+  }
+  if (saved && selected?.sandbox && PERMISSION_MODES.indexOf(selected.sandbox) > PERMISSION_MODES.indexOf(mode)) {
+    return usage('Saved session permissions exceed the configured mode. Set --mode explicitly to change the saved preset.');
+  }
+  if (profile === 'sdk-preset' && /^0\.[012]\./.test(runtime.version ?? '')) {
+    return usage('This session needs sdk-preset. Use --runtime desktop with DSH 0.3 or later.');
+  }
   const text = opts.task ?? stripBom(fs.readFileSync(path.resolve(opts['task-file']), 'utf8'));
   if (!text.trim()) return usage('the task is empty');
-  const bin = findDshBin();
-  const node = findDshNode(cfg);
-
   // log directory
   const now = new Date();
   const pad = (n) => String(n).padStart(2, '0');
   const stamp = `${now.getFullYear()}${pad(now.getMonth() + 1)}${pad(now.getDate())}-${pad(now.getHours())}${pad(now.getMinutes())}${pad(now.getSeconds())}`;
   const logDir = path.join(dshHome(), 'dispatch-logs', `${stamp}-${crypto.randomBytes(3).toString('hex')}`);
-  fs.mkdirSync(logDir, { recursive: true });
+  fs.mkdirSync(logDir, { recursive: true, mode: 0o700 });
   const eventsPath = path.join(logDir, 'events.jsonl');
   const stderrPath = path.join(logDir, 'stderr.log');
   fs.writeFileSync(path.join(logDir, 'task.md'), text);
-  const patch = buildPatch(cfg);
+  // sdk-preset otherwise inherits the interactive credential sources in dsh-base.
+  const auth = profile === 'sdk-preset' && !cfg.reuseSavedCredentials
+    ? ['credentials', 'authorization', 'deepseek-account'].map(id => '- id: ' + id + '\n  disabled: true\n').join('') : '';
+  // Restoring a chat must not start unrelated due reminders.
+  const schedule = profile === 'sdk-preset' ? '- id: schedule\n  disabled: true\n' : '';
+  const patch = (buildPatch(cfg) ?? '') + auth + schedule + overlay;
   const patchFile = patch ? path.join(logDir, 'patch.yml') : null;
   if (patch) fs.writeFileSync(patchFile, patch);
 
-  // pick the session: pinned > new > directory's current > new
-  let target = null;
-  let how = M.howNew;
-  let updateCurrent = !opts['one-off'];
-  if (opts['session-id']) {
-    target = opts['session-id']; how = M.howPinned; updateCurrent = false;
-  } else if (opts['one-off']) {
-    how = M.howOneOff;
-  } else if (!opts['new-session']) {
-    const cur = readRegistry()[registryKey(workDir)];
-    if (cur?.sessionId) { target = cur.sessionId; how = M.howResume; }
-  }
-
   const started = new Date();
   let before = target ? sessionUsage(target) : null;
-  const run = (sid) => runDsh({ node, bin, sid, workDir, text, mode, patchFile, eventsPath, stderrPath });
+  const runner = profile === 'sdk-preset' ? runPreset : runDsh;
+  const run = (sid) => runner({
+    runtime, sid, workDir, text, mode, explicitMode: pinned ? opts.mode : mode,
+    patchFile, eventsPath, stderrPath, agent: cfg.agent,
+  });
   let result = await run(target);
   let note = '';
 
-  // A failed resume (session locked by another writer, unknown, or from another directory) never starts a turn:
-  // rerun in a new session.
-  if (target && result.exit !== 0 && !turnStarted(result.events)) {
-    const why = last(result.events.filter((e) => e.type === 'error'))?.message || last(tailLines(stderrPath, 1)) || `exit ${result.exit}`;
+  // Pinned sessions never fall back. A task that depends on the history must stay on that ID.
+  const why = last(result.events.filter((e) => e.type === 'error'))?.message || tailLines(stderrPath, 10).join(' ');
+  const locked = /already owned by an active write handle/i.test(why);
+  const gone = /(?:session.{0,160}(?:does not exist|not found)|unknown session|no (?:stored|persisted) session)/i.test(why);
+  if (!pinned && target && result.exit !== 0 && !turnStarted(result.events) && (locked || gone)) {
     fs.renameSync(eventsPath, path.join(logDir, 'events-attempt1.jsonl'));
     fs.renameSync(stderrPath, path.join(logDir, 'stderr-attempt1.log'));
-    const gone = /unknown|not found|no (stored|persisted)|does not exist|no such/i.test(why) && !/write handle/i.test(why);
-    if (gone) {
+    if (gone && !locked) {
       note = M.gone(target);
     } else {
       note = M.locked(target, why);
-      if (how === M.howResume) updateCurrent = false;
+      updateCurrent = false;
     }
     how = M.howFallback;
     before = null;
@@ -419,7 +419,7 @@ async function main() {
   }
   const { events } = result;
   // A dsh that exits 0 without a single event did not run the task (e.g. a too-old Node).
-  const exit = result.exit === 0 && !events.length ? 1 : result.exit;
+  let exit = result.exit === 0 && !events.length ? 1 : result.exit;
   const elapsed = Math.round((Date.now() - started.getTime()) / 1000);
 
   const sessionEv = events.find((e) => e.type === 'session');
@@ -431,19 +431,23 @@ async function main() {
   fs.writeFileSync(path.join(logDir, 'answer.md'), answer);
 
   let reason = '';
-  if (turnEnd?.reason) {
+  if (errorEv) {
+    reason = `error: ${errorEv.message}`;
+  } else if (turnEnd?.reason) {
     reason = turnEnd.reason.kind;
     const er = turnEnd.reason.error;
     if (er) reason += `: ${[er.code, er.message].filter(Boolean).join(' ')}`;
-  } else if (errorEv) {
-    reason = `error: ${errorEv.message}`;
   } else if (!events.length) {
-    reason = `dsh printed no events (node ${node})`;
+    reason = `dsh printed no events (${runtime.command})`;
   }
 
   const sid = sessionEv?.sessionId || null;
+  if (pinned && exit === 0 && (sid !== target || !turnStarted(events) || (final?.sessionId && final.sessionId !== target))) {
+    reason = 'DSH did not confirm the requested session ID';
+    exit = 1;
+  }
   if (sid && updateCurrent && turnStarted(events)) saveCurrent(workDir, sid);
-  if (sid && cfg.attachToWorkspaces && turnStarted(events)) queueAttach(sid, workDir);
+  if (sid && !pinned && cfg.attachToWorkspaces && turnStarted(events)) queueAttach(sid, workDir);
 
   // this run's usage = session totals after - session totals before
   let usageLine = '';
@@ -463,14 +467,18 @@ async function main() {
   }
 
   const lines = [M.title, M.status(exit === 0 ? M.done : M.failed, exit, elapsed, reason)];
+  lines.push(`DSH: ${runtime.kind} ${runtime.version || '?'} / ${profile} · billion-context: ${plugin}`);
   if (sid) lines.push(M.session(sid, how));
+  if (pinned && exit !== 0) lines.push(M.note(cfg.lang === 'en'
+    ? 'Pinned ' + target + ' failed. No replacement session was started.'
+    : '指定会话 ' + target + ' 执行失败，未切换到新会话。'));
   if (note) lines.push(M.note(note));
   if (usageLine) lines.push(usageLine);
   if (costLine) lines.push(costLine);
   if (after?.found && cfg.contextWarnTokens > 0 && after.lastPromptTokens > cfg.contextWarnTokens) {
     lines.push(M.bigContext(after.lastPromptTokens, cfg.contextWarnTokens));
   }
-  lines.push(M.dir(workDir, mode), M.logs(logDir), M.tools(toolCalls.length));
+  lines.push(M.dir(workDir, how === M.howFallback ? mode : effectiveMode), M.logs(logDir), M.tools(toolCalls.length));
   for (const c of toolCalls.slice(0, maxToolLines)) {
     const { type, ...rest } = c;
     let s = JSON.stringify(rest);
@@ -493,7 +501,7 @@ function usage(msg) {
   return 2;
 }
 
-if (process.argv[1] && fileURLToPath(import.meta.url) === fs.realpathSync(process.argv[1])) {
+if (process.argv[1] && process.argv[1] !== '-' && fileURLToPath(import.meta.url) === fs.realpathSync(process.argv[1])) {
   main().then(
     (code) => { process.exitCode = code; },
     (e) => { process.stderr.write(`ds-task: ${e.message}\n`); process.exitCode = 1; },

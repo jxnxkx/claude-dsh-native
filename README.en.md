@@ -2,208 +2,184 @@
 
 English | [中文](README.md)
 
-> Claude plans, DeepSeek Harness executes — drives a real dsh agent (not just the API), with session reuse and cost estimates.
+Use **Claude Code or Codex** to send a task to a local [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness) (DSH) agent. You can also give either assistant the title or ID of a conversation you started in DSH Desktop and ask it to continue there.
 
-> **Unofficial project, not affiliated with DeepSeek.**
+DSH reads the project, runs tools and returns its answer. The dispatcher reports the session ID, tool calls, token usage, cache hits and estimated cost so you can check the result and review the diff. Output defaults to Chinese. Set `"lang": "en"` in the dispatch config for English.
 
-A Claude Code skill where **Claude plans, splits and reviews the work, and a local [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness) (`dsh --profile headless`) does it.**
-
-Claude writes a task brief and hands it to dsh with `ds-task.mjs`. dsh runs as a full agent in the given directory: it reads files, edits code and runs commands. When it finishes, the script summarizes the status, the tool calls, DeepSeek's answer, and this run's token usage, cache hit rate and estimated cost; then Claude reviews the result.
-
-```
-=== DeepSeek task result ===
-Status: completed (exit 0, 11s) - completed
-Session: session-… (resumed)
-Usage: 1 requests, input 9571 tokens (cache hit 9344, 98%), output 5; context now ~9571 tokens
-Cost estimate: ~CNY 0.0004 (off-peak rate, Asia/Shanghai 10-24 17:57; hit 0.0002 + miss 0.0002 + output 0.0000; prices checked 2026-10-24, your bill is authoritative)
-Workdir: … (permission workspace-write)
-Logs: ~/.dsh/dispatch-logs/20261024-175737-d78c38
-Tool calls: 0
---- DeepSeek's answer ---
-…
-```
-
-Output is in Chinese by default; set `"lang": "en"` in the config for English.
-
-## How this differs from API-based delegation tools
-
-Tools such as [handoff](https://github.com/dazuiba/handoff) and [claude-delegator-deepseek-mcp](https://github.com/fjgbue/claude-delegator-deepseek-mcp) send a prompt to the DeepSeek API and get text back; reading files, editing and running commands is still Claude's job.
-
-Here the executor is DeepSeek Harness itself, a complete agent:
-
-- it reads and edits files, runs commands and tests on its own; Claude only looks at the result and the diff;
-- it has sessions: later tasks for the same project continue the same dsh session, so DeepSeek remembers what it already read and did, and the history is served from DeepSeek's context cache;
-- it has dsh's own permission modes and sandbox (`read-only` / `workspace-write` / `danger-full-access`);
-- it reads the project's `AGENTS.md` / `CLAUDE.md`, so project conventions are shared;
-- sessions can be inspected in DeepSeek Harness Desktop or the web UI.
-
-The cost: dsh must be installed locally, and it is still a developer preview whose interfaces may change.
-
-## Features
-
-- **Per-project session continuation**: remembers a "current session" per `--workdir` and continues it by default. Also `--new-session` (start one and make it current), `--one-off` (start one without touching the current session, for parallel tasks) and `--session-id` (continue a specific session).
-- **Automatic fallback when a session is locked**: dsh allows one writer per session. If resuming fails with `already owned by an active write handle`, the task runs in a new session and the current session stays unchanged; if the session no longer exists, the new one becomes current.
-- **Usage and cost estimate**: reads this run's requests and input / cache-hit / output tokens from the dsh session log and prices them with the configured peak/off-peak rates.
-- **Encoding-safe**: the task text goes to dsh's stdin as raw UTF-8 bytes and the `--json` event stream is written to disk untouched, with no shell re-encoding.
-- **Cross-platform**: plain Node, no dependencies; Windows, macOS and Linux. dsh is located via PATH or `npm root -g`; if the Node running the script is older than 22.19, dsh runs on a newer one found on PATH or in Homebrew (see macOS below).
-- **Grouped in Desktop by project**: dispatched sessions are queued, and `open-desktop.mjs` files them under their folder's workspace before launching Desktop, instead of leaving them all "ungrouped". See below.
-- **Logs**: every run writes `~/.dsh/dispatch-logs/<timestamp>/` with `task.md`, `events.jsonl`, `answer.md`, `stderr.log` and `patch.yml`.
+This is an independent project with no affiliation to DeepSeek, Anthropic or OpenAI.
 
 ## Install
 
-Requirements: Node 22.19+ or 24+, and [Claude Code](https://claude.com/claude-code).
+You need Node.js 22.19 or newer to run the dispatch scripts, and either a supported DSH Desktop installation or the standalone npm CLI. On Windows with Desktop 0.3.0-rc.2, you can skip installing npm DSH.
+
+```bash
+git clone https://github.com/jxnxkx/claude-dsh-native.git
+cd claude-dsh-native
+node scripts/install.mjs --target both --dry-run
+node scripts/install.mjs --target both
+```
+
+| Installation command | Skill destination |
+| --- | --- |
+| `node scripts/install.mjs` or `--target claude` | `~/.claude/skills/dsh-native/` |
+| `node scripts/install.mjs --target codex` | `~/.agents/skills/dsh-native/` |
+| `node scripts/install.mjs --target both` | Both directories above |
+| `node scripts/install.mjs ./my-project/.claude/skills` | `./my-project/.claude/skills/dsh-native/` |
+
+The installer backs up changed skill files under `~/.dsh-native-backups/` before replacing them. It keeps an existing `~/.dsh/dispatch-config.json` and creates one from the [example](skill/dsh-native/dispatch-config.example.json) only when missing. It leaves DSH profile files alone. Use `--dry-run` to preview installation changes.
+
+## First dispatch
+
+Ask Claude Code or Codex to “Use dsh-native to check the tests in this project with DeepSeek.” To continue an existing conversation, try “Use DeepSeek to continue the DSH conversation named Cache cost review. Check whether the benchmark covers a cold cache.”
+
+The following commands run from the repository root. After installation, you can substitute the full path to the installed `ds-task.mjs` in either skill directory.
+
+```bash
+# Check the runtime and profile without sending a task.
+node skill/dsh-native/ds-task.mjs --workdir ./my-project --dry-run
+
+# Start a task, then follow up in the same project session.
+node skill/dsh-native/ds-task.mjs --workdir ./my-project --mode read-only --task "Find the failing test and explain why it fails"
+node skill/dsh-native/ds-task.mjs --workdir ./my-project --mode workspace-write --task "Fix the test and run it again"
+```
+
+Use `--task-file ./brief.md` for a UTF-8 brief in place of `--task`. A real dispatch can incur model charges and run tools within its permissions. See [credentials](#credentials) before sending your first task.
+
+## Continue a Desktop conversation
+
+```bash
+# Inspect the local session index, optionally filtered by project.
+node skill/dsh-native/ds-task.mjs --list-sessions --workdir ./my-project
+
+# Check the chosen ID, directory, permissions and profile first.
+node skill/dsh-native/ds-task.mjs --session-title "Cache cost review" --dry-run
+
+# Choose one way to resume. Replace the sample title or ID with your own.
+node skill/dsh-native/ds-task.mjs --session-title "Cache cost review" --task "Compare the two estimates we discussed"
+node skill/dsh-native/ds-task.mjs --session-id session-EXAMPLE --task "Explain the largest cost difference"
+```
+
+- **Title matching is exact.** For duplicate titles, narrow the search with `--workdir` or specify the ID. The list uses local workspace and session metadata. A missing or stale title may require the ID. A workspace name alone cannot identify a conversation.
+- **Check the directory.** An indexed session can supply its own working directory. If DSH cannot infer it, pass the ID and matching `--workdir`. A conflicting directory or a subagent session stops the dispatch.
+- **An explicit ID or title pins the run.** If the session is busy, missing or incompatible, the dispatcher reports the problem and never retries in a different conversation. It leaves the project's current-session pointer unchanged. Use the same ID or title again for the next follow-up.
+- **The session determines the DSH profile.** A session with an agent preset such as `standard` resumes through `sdk-preset` using DSH's JSON-RPC interface. Use DSH 0.3 with preset support. A regular session without a preset uses `headless`. The runtime and profile appear in the summary. The SDK path uses the configured model, rejects interactive approval requests and disables scheduled reminders for the dispatch.
+- **Review permissions before resuming.** On DSH 0.3, omitting `--mode` for a pinned conversation preserves the saved permission preset. The dispatcher refuses a known saved mode that exceeds the configured mode. **An explicit `--mode` may persist in the conversation**, including when you reopen it in Desktop. Use it only if you want that change. A dry run can report `saved` when the exact mode is unavailable.
+
+### Ordinary project sessions
+
+Without an ID or title, `--workdir` selects the current session recorded in `~/.dsh/dispatch-sessions.json`. Use `--new-session` to replace that pointer or `--one-off` to run a separate task without changing it. These flags, `--session-id` and `--session-title` are mutually exclusive.
+
+Only an implicit resume can fall back to a new session after a recognized lock or missing-session error before the turn starts. A lock leaves the current pointer unchanged. A missing session lets the new one become current. If the history matters, pin the ID or title.
+
+**Neither 40 tool calls nor 200,000 tokens causes a session switch.** The first value controls the number of tool calls displayed. A positive context threshold produces an informational message. The default is now zero. DSH and the model still enforce their own context limits.
+
+## Choose a runtime
+
+Use `--runtime` for one invocation or set `runtime` in the dispatch config.
+
+| Mode | Selection |
+| --- | --- |
+| `auto` (default) | Honor an explicit `DSH_BIN` first. Otherwise probe Desktop, then use npm if Desktop is unavailable. |
+| `desktop` | Require the bundled CLI. A failed probe stops the command. |
+| `npm` | Use the standalone JavaScript entry from `DSH_BIN`, `PATH` or `npm root -g`. |
+
+On Windows the dispatcher locates `%LOCALAPPDATA%\Programs\DeepSeek Harness\DeepSeek Harness.exe`. For a custom installation, set `desktop.path` to its absolute executable path. The dispatcher checks for `resources/runtime/cli/bin/dsh.cmd` and `app.asar`, then launches the same Electron CLI entry directly without a shell. It checks `--version` before dispatch. This follows the CLI shipped with Desktop even if a terminal's `dsh` resolves to an older npm package.
+
+The bundled CLI starts its own process. The running GUI, its open sessions and its `desktop` profile remain separate. You can use this runtime with Desktop closed.
+
+The Windows smoke test used Node 24.15.0 for the dispatcher and Desktop 0.3.0-rc.2 with bundled Node 24.22.3 for DSH. The standalone npm package of that DSH release requires Node `^24.22.3 || >=26.13.1`. The dispatcher checks the npm package's Node requirement. Use `DSH_NODE` or `nodePath` for a compatible Node binary, and point `DSH_BIN` only at a JavaScript entry such as `lib/bin.js`.
+
+On macOS the bundled probe looks under `/Applications/DeepSeek Harness.app`. This path for 0.3 is unverified. On Linux use npm. To set up the standalone CLI, install it and check which version DSH resolves.
 
 ```bash
 npm install -g @deepseek-ai/dsh
-git clone https://github.com/jxnxkx/claude-dsh-native.git
-cd claude-dsh-native
-node scripts/install.mjs
+node skill/dsh-native/ds-task.mjs --runtime npm --workdir ./my-project --dry-run
 ```
 
-`install.mjs` copies `skill/dsh-native/` to `~/.claude/skills/dsh-native/` (**overwriting a directory of the same name**) and creates a default `~/.dsh/dispatch-config.json` if there is none. To install into one project only: `node scripts/install.mjs <project>/.claude/skills`.
+## DSH skills and Bili Context
 
-Then ask Claude Code to "dispatch this to DeepSeek". You can also run it by hand:
+DSH can advertise user skills from `$DSH_HOME/skills/<name>/SKILL.md` to both `headless` and `sdk-preset`. The skill installed into Claude Code or Codex handles dispatch. The DSH agent discovers its own skills separately.
+
+DSH registers plugins by profile. Installing [Bili Context](https://github.com/ranxianglei/billion-context) in `desktop` alone leaves `headless` and `sdk-preset` unchanged. To request the native plugin for a single dispatch, first use `--dry-run` to check the selected profile.
 
 ```bash
-node ~/.claude/skills/dsh-native/ds-task.mjs --workdir ./my-project --task "Run the tests and fix the failures"
+node skill/dsh-native/ds-task.mjs --runtime desktop --with-bili --workdir ./my-project --dry-run
+node skill/dsh-native/ds-task.mjs --runtime desktop --with-bili --workdir ./my-project --task "Summarize the remaining work"
 ```
 
-See `--help` for all options.
+- `--with-bili` currently requires **DSH 0.3.0-rc.2** with a compatible enabled npm installation of `billion-context`. It supports the standard `headless` and `sdk-preset` bundle lists. Unsupported versions, conflicting compaction settings, disabled plugins and incompatible layouts can stop the run before dispatch.
+- When the selected profile already has a compatible Bili bundle, the dispatcher uses it directly. Otherwise it references Desktop's installed native plugin and compaction gate in a per-run patch. This leaves existing `cordis.patch.yml` files in place. It does not copy arbitrary Desktop plugins or folding preferences into the target profile.
+- With the Desktop overlay, the default plugin session directory is `$DSH_HOME/dispatch-bili/<profile>/sessions` unless `BILI_SESSIONS_DIR` is set. Include `--with-bili` on each invocation or set `"withBili": true` in the dispatch config. Use `--no-bili-overlay` to skip injection for one task. Skipping injection leaves normal profile plugin behavior in place.
+- `listed` describes a profile registration and `desktop-overlay` describes a prepared patch. Neither proves that Bili compressed a particular request. A dry run checks configuration without starting the plugin or sending model traffic.
 
-### macOS
+## Credentials
 
-Tested on macOS 26 (Apple Silicon, case-insensitive APFS, the default).
+DSH's stock headless profile reads environment variables and `.env`. Choose the source that matches your account.
 
-```bash
-brew install node@24                      # keg-only: not added to PATH
-export PATH="/opt/homebrew/opt/node@24/bin:$PATH"   # put this in ~/.zprofile to make it the default
-npm install -g @deepseek-ai/dsh
-git clone https://github.com/jxnxkx/claude-dsh-native.git
-cd claude-dsh-native
-node scripts/install.mjs
-node ~/.claude/skills/dsh-native/open-desktop.mjs --create-shortcut
-```
+1. Set `DEEPSEEK_API_KEY` in the environment that launches Claude Code or Codex.
+2. Put `DEEPSEEK_API_KEY=...` in `~/.dsh/.env`. DSH also reads the working directory's `.env`. Keep it out of version control.
+3. To reuse a saved Desktop or web API key, set `"reuseSavedCredentials": true` in `dispatch-config.json`. The dispatch patch enables `credentials`, `authorization` and `deepseek-account`. Existing profile settings can stay in place.
 
-- **Node version**: on Node older than 22.19, dsh **prints nothing and exits 0**. If an older Node comes first on PATH (e.g. the official installer's 22.16 in `/usr/local/bin`, ahead of Homebrew), that is what Claude Code runs `node ds-task.mjs` with. The script then runs dsh on `DSH_NODE`, the config's `nodePath`, or a 22.19+ Node from PATH or common locations such as `/opt/homebrew/opt/node@24/bin/node` (Homebrew's stable `opt/` link is preferred, so `brew upgrade` does not break it), and fails loudly if there is none.
-- **Launcher**: `--create-shortcut` creates "DeepSeek Harness (with dispatched sessions).app" in `~/Applications` (a small `osacompile` applet with Desktop's icon); open it from Launchpad or Spotlight, or drag it to the Dock. `--shortcut-dir ~/Desktop` puts it on the desktop instead. It records absolute paths of the Node and script it was created with; recreate it after moving the skill.
-- **Quitting Desktop fully**: closing the window (red button) leaves every Desktop process running (the main process, its built-in dsh backend, the Electron helpers), still holding session locks and still able to overwrite `workspace.json`. Use ⌘Q, or Quit from the Dock icon; there is no menu-bar icon. The launcher counts any process whose executable is under `/Applications/DeepSeek Harness.app/Contents/` as running; Desktop's backend listens on a random port, not `webPort`.
-- **Notices**: opened as an app there is no terminal, so the launcher shows notices with `osascript display dialog` (dismissed after 20 s).
-- **Letter case**: `--workdir ~/project/myproj` and `~/Project/MyProj` are the same folder. The script takes the on-disk case via `fs.realpathSync.native` (the same canon dsh's `fs.realpath` uses for workspaces), so continuation and workspace matching never fork on case.
+For account sign-in without an API key, set `agent.provider` to `deepseek-account` and enable `reuseSavedCredentials`. Keep the model and effort fields in the same `agent` object. The API-based estimate may differ from account billing. The SDK dispatch path explicitly disables these three saved-credential plugins when reuse is off.
 
-## API key
+## Configuration
 
-**Since dsh 0.2.1, the headless profile no longer reads the credentials saved by Desktop/web** (`~/.dsh/.credentials.yaml`); it reads environment variables and `.env` only. Pick one:
-
-1. Set `DEEPSEEK_API_KEY` in the environment that launches Claude Code.
-2. Put `DEEPSEEK_API_KEY=...` in a `.env` file: dsh reads `~/.dsh/.env` (recommended, it never travels with a repository) and `.env` in the working directory (add it to `.gitignore` if you use this one).
-3. Reuse the key saved by Desktop/web: set `"reuseSavedCredentials": true` in the config, and each run's patch re-enables the `credentials`, `authorization` and `deepseek-account` plugins. Or add this to `~/.dsh/profiles/headless/cordis.patch.yml` yourself:
-
-   ```yaml
-   - id: credentials
-     disabled: false
-   - id: authorization
-     disabled: false
-   - id: deepseek-account
-     disabled: false
-   ```
-
-**If Desktop is signed in with a DeepSeek account and has no API key** (the credentials file holds only account grants, no `DEEPSEEK_API_KEY`), none of the above finds a key. Set the config's `agent.provider` to `deepseek-account` (what Desktop itself uses) and turn on `reuseSavedCredentials`; headless then reuses Desktop's sign-in. Billing goes through the account, while the cost estimate still uses the configured API prices and may not match.
-
-If no key is found, the output says so. The script never reads or prints the key.
-
-## Config
-
-`~/.dsh/dispatch-config.json` (or the path in `DS_DISPATCH_CONFIG`); see [`dispatch-config.example.json`](skill/dsh-native/dispatch-config.example.json). Missing fields fall back to defaults.
+The dispatcher reads `$DSH_HOME/dispatch-config.json` with `DSH_HOME` defaulting to `~/.dsh`. You can select another file with `DS_DISPATCH_CONFIG` or `--config`. See the [example config](skill/dsh-native/dispatch-config.example.json). Existing settings remain in effect when you reinstall.
 
 | Field | Default | Meaning |
 | --- | --- | --- |
-| `lang` | `zh` | Output language, `zh` or `en` |
-| `permissionMode` | `workspace-write` | Default permission; `--mode` overrides it per run |
-| `agent` | `{"provider":"deepseek-official","model":"deepseek-flash","reasoningEffort":"max"}` | Written into each run's `--patch` and **replaces** the headless profile's `agent-default-model` config. Thinking effort: `off / low / high / max`. `null` keeps the profile as it is |
-| `reuseSavedCredentials` | `false` | See above |
-| `maxToolLines` | `40` | Tool calls listed in the summary |
-| `contextWarnTokens` | `200000` | When the context passes this, the output suggests `--new-session`. With a context-folding or replay plugin installed, raise it or set `0` to turn it off |
-| `attachToWorkspaces` | `true` | Queue dispatched sessions so `open-desktop.mjs` can file them under Desktop workspaces |
-| `nodePath` | `null` | Node used to run dsh (22.19+). `null`: the Node running the script if new enough, else one from PATH or common locations. `DSH_NODE` takes precedence |
-| `desktop` | see below | `path` (Desktop executable), `processName` (to detect it running; empty by default on macOS, where the .app bundle path is used), `webPort` (`dsh web` port, default 3080). `null` means the platform default |
-| `pricing` | see example | Prices (CNY per 1M tokens, `peak` / `offPeak`, each with `cacheHit` / `cacheMiss` / `output`), `timeZone`, `peakDays`, `peakHours`, `holidays`, `checked` |
+| `lang` | `zh` | Summary language, `zh` or `en` |
+| `withBili` | `false` | Request Bili for each dispatch, subject to the same checks as `--with-bili`. |
+| `runtime` | `auto` | Runtime selection as described above |
+| `permissionMode` | `workspace-write` | Default for project dispatches. Review the saved mode for pinned conversations. |
+| `agent` | `{"provider":"deepseek-official","model":"deepseek-flash","reasoningEffort":"max"}` | A supplied object replaces the default. `null` leaves the headless model alone. The SDK path needs a provider and model. |
+| `reuseSavedCredentials` | `false` | Request the saved-credential plugins for the dispatch |
+| `maxToolLines` | `40` | Tool calls displayed in the summary. Also available as `--max-tool-lines`. |
+| `contextWarnTokens` | `0` | Optional informational threshold. Zero disables the hint. |
+| `attachToWorkspaces` | `true` | Queue project dispatches for Desktop grouping. Pinned sessions skip this queue. |
+| `nodePath` | `null` | Node executable for npm DSH. `DSH_NODE` takes precedence. |
+| `desktop` | See example | Executable or app bundle path, process name and `dsh web` port (3080) |
+| `pricing` | See example | CNY per million tokens, peak and off-peak schedules, holidays and price check date |
 
-Default prices follow the [official pricing page](https://api-docs.deepseek.com/zh-cn/quick_start/pricing) as of 2026-10-24: off-peak cache hit 0.02, cache miss 1, output 4; doubled at peak (weekdays 09–12 and 14–18 Beijing time). When prices change, edit the config only.
+Use `read-only` for inspection, `workspace-write` for edits inside the work directory and `danger-full-access` only when the task requires unrestricted access as your user. Review the actual changes and run acceptance tests independently.
 
-## Permissions: workspace-write or danger-full-access
+## Logs and estimates
 
-| | `workspace-write` (default) | `danger-full-access` |
-| --- | --- | --- |
-| Writes | the working directory only | the whole machine, as your user |
-| Commands | sandboxed | unrestricted |
-| Catch | the sandbox blocks some child processes. On Windows, `node --test` failed with `EPERM` in our tests; DeepSeek then asks for elevation and, if refused, may try another way around | no safety net: mistakes cost the same as if you typed the commands |
-| Use when | by default; Claude runs the acceptance checks outside | tests or installs are really needed, the tree is committed and the brief states the scope |
+A dispatch writes the task, events, response, stderr and any generated patch to `~/.dsh/dispatch-logs/<timestamp>/`. These files may contain private project data. Headless logs the DSH JSON stream. The SDK path records corresponding session, status, tool, error and final events.
 
-Use `--mode read-only` for research-only tasks.
+Usage comes from the difference between the session log totals before and after the task. The estimate uses the configured rates at the task's start time. It may miss auxiliary requests such as title generation, include another writer's usage, or differ from the bill when a task crosses a rate boundary. The sample rates were last checked on 2026-10-24. Update them against [DeepSeek's pricing page](https://api-docs.deepseek.com/zh-cn/quick_start/pricing) for your account. Add holidays manually. Make-up workdays follow the configured weekday schedule.
 
-## Session locks and the GUI (observed)
+## Desktop session locks and workspace grouping
 
-- One writer per session at a time. **Once Desktop or the web UI has opened a session, it keeps that session's write lock**: switching to another session or closing the browser tab does not release it; only quitting Desktop fully (including the tray icon) or stopping `dsh web` does. Dispatches then fall back to a new session (the task still completes, just without continuation).
-- On macOS (observed): merely opening a session may not take the lock right away, but once you have sent a message in it, Desktop's built-in dsh backend holds it until ⌘Q. The lock is `flock(2)`; dsh ships the darwin-arm64 native addon, nothing extra to install.
-- **Desktop does not refresh live** when another process writes to the same session; restart it to see the new turns. The web UI shows them after a page reload.
-- Tip: while Claude is dispatching, don't open that project's current session in the GUI. Look after the batch is done, then quit before the next dispatch.
+DSH allows a single writer per session. If a pinned session is busy, finish the other task or fully quit the application holding it, then retry the same ID. On Windows check the tray. On macOS use ⌘Q. The earlier 0.2.1-rc.3 Desktop could hold write locks after switching sessions and needed a restart to show external writes. The offline 0.3 test does not establish how long a live GUI holds a lock.
 
-## Showing dispatched sessions under their project in Desktop
+A dispatched conversation can appear as ungrouped in Desktop. To put queued sessions under their matching workspace, fully quit Desktop and stop `dsh web` before running the launcher.
 
-Desktop groups sessions by workspace (folder); the list lives in `~/.dsh/storages/workspace.json`. A session only gets into it when Desktop or the web UI creates the session itself. Headless runs never do, so dispatched sessions show up as "ungrouped". Adding dsh's workspace plugin to the headless profile does not help (tested: the plugin only provides the interface and never attaches anything by itself).
+```bash
+node skill/dsh-native/open-desktop.mjs --dry-run
+node skill/dsh-native/open-desktop.mjs
+```
 
-What this project does:
+The launcher matches canonical paths, creates missing workspaces, skips existing memberships and writes a backup at `~/.dsh/storages/workspace.json.bak-attach` before replacing `workspace.json`. Running GUI services can overwrite an external edit, so the launcher skips attachment if it detects them. It records the outcome in `~/.dsh/dispatch-logs/open-desktop.log`.
 
-1. After each run, `ds-task.mjs` appends `{sessionId, workDir}` to `~/.dsh/dispatch-pending-attach.json`.
-2. **Quit Desktop fully (on Windows including the tray icon; on macOS ⌘Q, closing the window is not enough) and stop `dsh web`**, then run:
+- `--no-launch` attaches without opening Desktop.
+- `--create-shortcut` creates a Windows shortcut or a macOS launcher in `~/Applications`. Recreate it after moving the skill. Choose another destination with `--shortcut-dir`.
+- `node skill/dsh-native/attach-workspaces.mjs --dry-run` previews the pending queue and running applications. Direct attachment refuses to run while Desktop or Web is active (exit 3). Only use `--force` for a confirmed false positive. Concurrent GUI writes can discard attached sessions after the queue has been cleared.
 
-   ```bash
-   node ~/.claude/skills/dsh-native/open-desktop.mjs
-   ```
-
-   It finds the workspace for each folder by canonical path (both sides go through `realpath`, so other letter case or a symlinked path still matches; Windows also folds case) and puts the session first; a folder without a workspace gets a new one (titled after the folder, listed first); sessions already in a workspace are skipped. The registry is backed up to `workspace.json.bak-attach` and written atomically (temp file + rename), keeping the file's permissions (dsh makes it owner-only on macOS/Linux). Then Desktop starts.
-
-   - `--dry-run`: report the queue size, whether Desktop/web is running and which program would start; change nothing.
-   - `--no-launch`: attach only.
-   - `--create-shortcut`: on Windows, add a "DeepSeek Harness (with dispatched sessions)" shortcut to the desktop and Start menu; on macOS, an app of that name in `~/Applications` (see macOS above).
-
-Why quit first: while running, Desktop and `dsh web` keep the list in memory, do not watch the file, and rewrite the whole file on their next change, so an outside edit would be lost. When the launcher sees them running (by process name or, on macOS, the .app bundle path, and the `webPort` port), it only warns and launches Desktop without attaching. Log: `~/.dsh/dispatch-logs/open-desktop.log`.
-
-To attach without launching anything, run `node ~/.claude/skills/dsh-native/attach-workspaces.mjs`. It makes the same check: while Desktop or `dsh web` is running it refuses (exit code 3) and leaves the queue and `workspace.json` untouched.
-
-- `-h` / `--help`: print usage only. Unknown arguments are an error (exit code 2) and attach nothing.
-- `--dry-run`: print which sessions would be attached, which workspaces created, and what is blocking the run right now (`blockedBy`); write nothing.
-- `--force`: skip the running check. **Risky**: if Desktop or `dsh web` is in fact running, its next change to the list rewrites `workspace.json` from its in-memory copy and this attach is lost, while the queue has already been emptied, so those sessions are not retried unless you add them back to `~/.dsh/dispatch-pending-attach.json` by hand. Use it only for a confirmed false positive, e.g. another program holding `webPort`.
-
-Default Desktop locations: Windows `%LOCALAPPDATA%\Programs\DeepSeek Harness\DeepSeek Harness.exe`, macOS `/Applications/DeepSeek Harness.app`; Linux has no default, set `desktop.path`. Tested on Windows and macOS: after quitting Desktop and opening it through the launcher, new workspaces and attached sessions showed up correctly. The Linux defaults are unverified; set them in the config.
-
-## Observed effect
-
-In a small directory, the first (new-session) task read a file and answered: 3 requests, ~28k input tokens (86% cache hit, because the system prompt itself is cached). A follow-up that continued the same session took 1 request with a 98% cache hit and did not re-read the file.
-
-## Limits of the cost estimate
-
-- It is an estimate; the DeepSeek platform bill is authoritative.
-- Public holidays are off-peak, but you must list them in `holidays`; make-up working days are judged by weekday only.
-- The whole run is priced by the period its **start time** falls in; long runs crossing a peak/off-peak boundary are off.
-- Only model requests recorded in the dsh session log are counted; auxiliary requests such as dsh generating a session title are not.
-- If another process is writing to the same session at the same time (e.g. queued behind the lock), this run's difference may include its requests.
-
-## Tested versions
-
-- `@deepseek-ai/dsh` 0.2.1-rc.3 (CLI and Desktop on the same version), model `deepseek-flash` (DeepSeek-V4.1-Flash-1017)
-- Node 24.15, Windows 10 (PowerShell 5.1 and Git Bash)
-- Node 24.22.1 (Homebrew `node@24`) and 22.16 (script only; dsh switched to 24), macOS 26.5 (Apple Silicon, case-insensitive APFS), Desktop 0.2.1-rc.3 (`com.deepseek.dsh`), account sign-in (`deepseek-account`)
-  - Tested: new session, continuation (`--workdir` in other letter case), two processes racing for a session, fallback while Desktop holds the session; after quitting Desktop, the launcher attached the sessions and they showed under their workspace
-
-dsh is a developer preview; its event format, profile plugin ids and session log format may change. Session logs are zstd-compressed and need the built-in zstd support of Node 22.15+ / 23.8+.
-
-## Development
+## Testing and compatibility
 
 ```bash
 node --test
+# Optional offline integration test with DSH Desktop installed
+node scripts/smoke-desktop.mjs
 ```
+
+**Windows, DSH Desktop 0.3.0-rc.2.** The smoke test runs the actual bundled CLI in a temporary home against a local mock model on `127.0.0.1`. It creates a `standard` session via the SDK, resumes by ID, then creates a separate headless conversation and resumes it by ID and by generated title. It checks the history and reply on the wire, the synthetic DSH skill in both profiles and `deepseek-flash` with `max` effort. It does not exercise a live provider account or a GUI-held conversation.
+
+Run `node scripts/smoke-desktop.mjs --with-bili` to also run a temporary copy of your trusted Desktop plugin. With billion-context 0.1.219, this checks for compression tools in both profiles and sends a scripted `compress` call through headless. Later requests must retain the summary and recent messages without the original text. Real model decisions and savings are unmeasured.
+
+**Historical tests, DSH 0.2.1-rc.3.** Earlier Windows 10 and macOS 26.5 runs covered npm dispatch, session continuation, lock fallback and Desktop grouping. These results predate the Desktop runtime selector, SDK preset support and Bili overlay. Treat DSH profile IDs and log formats as version-dependent.
 
 ## License
 
-[MIT](LICENSE). Not affiliated with DeepSeek or Anthropic.
+[MIT](LICENSE).

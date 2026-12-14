@@ -1,0 +1,218 @@
+#!/usr/bin/env node
+// Opt-in offline integration test. Real Desktop runner, synthetic sessions, mock model.
+// No installed skill, profile, existing conversation or API key is required.
+import assert from 'node:assert/strict';
+import { execFile } from 'node:child_process';
+import { randomUUID } from 'node:crypto';
+import { once } from 'node:events';
+import fs from 'node:fs';
+import http from 'node:http';
+import os from 'node:os';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { promisify } from 'node:util';
+import { desktopDefaults } from '../skill/dsh-native/desktop-status.mjs';
+import { resolveDesktopSession } from '../skill/dsh-native/desktop-sessions.mjs';
+import { resolveRuntime } from '../skill/dsh-native/runtime.mjs';
+import { openSdk } from '../skill/dsh-native/sdk-session.mjs';
+
+const withBili = process.argv.includes('--with-bili');
+const sourceModules = path.join(process.env.DSH_HOME || path.join(os.homedir(), '.dsh'), 'profiles', 'desktop', 'node_modules');
+const dispatch = fileURLToPath(new URL('../skill/dsh-native/ds-task.mjs', import.meta.url));
+const desktop = { path: desktopDefaults().path };
+const agent = { provider: 'deepseek-official', model: 'deepseek-flash', reasoningEffort: 'max' };
+const title = '本机演示对话';
+// Copy only the installed plugin code into the test home. Do not read real
+// session data, .env, credentials, profile patches, or the user's Bili config.
+function stageBili(dsh, url) {
+  const profile = path.join(dsh, 'profiles', 'desktop');
+  const source = path.join(sourceModules, 'billion-context');
+  const target = path.join(profile, 'node_modules', 'billion-context');
+  const { version } = JSON.parse(fs.readFileSync(path.join(source, 'package.json'), 'utf8'));
+  fs.mkdirSync(target, { recursive: true });
+  for (const part of ['package.json', 'dsh.bundle.patch.yml', 'dist']) {
+    fs.cpSync(path.join(source, part), path.join(target, part), { recursive: true });
+  }
+  const zod = path.join(sourceModules, 'zod');
+  if (fs.existsSync(zod)) fs.cpSync(zod, path.join(profile, 'node_modules', 'zod'), { recursive: true });
+  fs.writeFileSync(path.join(profile, 'package.json'), JSON.stringify({
+    dependencies: { 'billion-context': version },
+    dsh: { profile: { bundles: ['@deepseek-ai/dsh-base', '@deepseek-ai/dsh-web-app', 'billion-context'] } },
+  }));
+  Object.assign(process.env, {
+    XDG_CONFIG_HOME: path.join(home, 'config'), XDG_DATA_HOME: path.join(home, 'data'),
+    XDG_STATE_HOME: path.join(home, 'state'), XDG_CACHE_HOME: path.join(home, 'cache'),
+    BILI_CONFIG_FILE: path.join(home, 'bili.json'), BILI_SQLITE_AUTO_DOWNLOAD: '0',
+    ACP_AUTO_UPDATE: '0', BILI_ADVISORY_CHECK: '0', BILI_RELEASE_NOTES_CHECK: '0',
+    BILI_RELEASE_NOTES_URL: url, BILI_ADVISORY_URL: url, BILI_UPDATE_POLICY_URL: url,
+    BILI_UPSTREAM_PROXY: url, BILI_NOTICES_URL: url,
+  });
+  console.log('Testing a temporary copy of billion-context ' + version);
+}
+
+function requestCompression(body, send) {
+  const original = body.messages.map(m => JSON.stringify(m)).find(s => s.includes('FOLD_ORIGINAL'));
+  const ref = original?.match(/m\d{5}/)?.[0];
+  assert.ok(ref, 'Bili did not tag the synthetic history');
+  const summary = 'FOLD_SUMMARY The mock model produced a synthetic table of repeated ones. The project was unchanged. Continue with sample two.';
+  const content = JSON.stringify([{ startId: ref, endId: ref, topic: 'Table', summary }]);
+  send('content_block_start', { index: 0, content_block: { type: 'tool_use', id: 'toolu_test', name: 'compress', input: {} } });
+  send('content_block_delta', { index: 0, delta: { type: 'input_json_delta', partial_json: JSON.stringify({ content }) } });
+  send('content_block_stop', { index: 0 });
+  send('message_delta', { delta: { stop_reason: 'tool_use', stop_sequence: null }, usage: { output_tokens: 85 } });
+  send('message_stop');
+}
+
+const requests = [];
+const server = http.createServer(async (req, res) => {
+  if (req.method !== 'POST' || !req.url.endsWith('/v1/messages')) return res.writeHead(404).end();
+  const chunks = [];
+  for await (const chunk of req) chunks.push(chunk);
+  const body = JSON.parse(Buffer.concat(chunks).toString('utf8'));
+  // Title generation runs independently and receives an auxiliary SSE response.
+  const task = body.tools?.length && /(PRESET|HEADLESS)_/.test(JSON.stringify(body.messages));
+  const number = task ? requests.push(body) : 0;
+  const message = {
+    id: 'msg_' + number, type: 'message', role: 'assistant', model: body.model,
+    content: [], usage: { input_tokens: 12, output_tokens: 0 },
+  };
+  res.writeHead(200, { 'Content-Type': 'text/event-stream' });
+  function send(type, data) {
+    res.write('event: ' + type + '\ndata: ' + JSON.stringify({ type, ...data }) + '\n\n');
+  }
+  send('message_start', { message });
+  if (withBili && number === 6) {
+    requestCompression(body, send);
+    return res.end();
+  }
+  let text = number ? 'MOCK_REPLY_' + number : title;
+  // Put enough recent material after the target to clear Bili's protected tail.
+  if (withBili && number === 3) text += ' FOLD_ORIGINAL' + ' test data 1,'.repeat(4000);
+  if (withBili && number === 4) text += ' TAIL_UNCHANGED' + ' test data 2,'.repeat(3000);
+  send('content_block_start', { index: 0, content_block: { type: 'text', text: '' } });
+  send('content_block_delta', { index: 0, delta: { type: 'text_delta', text } });
+  send('content_block_stop', { index: 0 });
+  send('message_delta', { delta: { stop_reason: 'end_turn', stop_sequence: null }, usage: { output_tokens: 5 } });
+  send('message_stop');
+  res.end();
+});
+// The plugin can use HTTP CONNECT. Accept only this mock server and reuse the
+// socket locally. No outbound connections are made by this handler.
+server.on('connect', (req, socket, head) => {
+  if (!withBili || req.url !== '127.0.0.1:' + server.address().port) return socket.destroy();
+  socket.write('HTTP/1.1 200 Connection Established\r\n\r\n');
+  if (head.length) socket.unshift(head);
+  server.emit('connection', socket);
+});
+
+const home = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-desktop-smoke-')));
+const workDir = path.join(home, '测试 project');
+const stderrPath = path.join(home, 'sdk.log');
+const sessionId = 'session-' + randomUUID();
+
+async function seed(runtime) {
+  let result;
+  const sdk = openSdk({
+    runtime, workDir, mode: 'read-only', stderrPath,
+    onEvent({ event }) { if (event.type === 'turn/end') result = event.data.reason; },
+  });
+  try {
+    await sdk.call('initialize', { cwd: workDir, ...agent, approvalRequests: true });
+    await sdk.call('session/prompt', { sessionId, contentBlocks: [{ type: 'text', text: 'PRESET_FIRST' }] });
+    await sdk.call('session/wait', { sessionId });
+    assert.equal(result?.kind, 'completed', JSON.stringify(result));
+  } finally {
+    await sdk.close();
+  }
+  assert.equal(resolveDesktopSession({ id: sessionId, workDir }).agentPreset, 'standard');
+  assert.equal(requests.length, 1);
+  console.log('OK: sdk-preset created a standard session via the local mock');
+}
+
+async function run(task, id, byTitle = false) {
+  const args = [dispatch, '--runtime', 'desktop', '--mode', 'read-only', '--task', task];
+  if (withBili) args.push('--with-bili');
+  if (byTitle) args.push('--session-title', title);
+  else {
+    args.push('--workdir', workDir);
+    if (id) args.push('--session-id', id);
+  }
+  const { stdout } = await promisify(execFile)(process.execPath, args, { cwd: workDir, windowsHide: true, timeout: 45000 });
+  assert.ok(stdout.includes('MOCK_REPLY_' + requests.length), stdout);
+  if (id) assert.ok(stdout.includes(id), stdout);
+  return stdout;
+}
+
+try {
+  server.listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  const url = 'http://127.0.0.1:' + server.address().port;
+  const dsh = path.join(home, '.dsh');
+  const skillDir = path.join(dsh, 'skills', 'domain-probe');
+  fs.mkdirSync(skillDir, { recursive: true });
+  fs.writeFileSync(path.join(skillDir, 'SKILL.md'), '---\nname: domain-probe\ndescription: Offline integration test skill\n---\n# Test skill\nUse this only in the mock environment.\n');
+  fs.mkdirSync(workDir);
+  process.chdir(workDir);
+  // Do not forward credentials, profile overrides, preloaders, or user cache paths.
+  const keep = ['PATH', 'SystemRoot', 'ComSpec', 'PATHEXT', 'WINDIR', 'LANG'];
+  process.env = {
+    ...Object.fromEntries(keep.filter(k => process.env[k]).map(k => [k, process.env[k]])),
+    HOME: home, USERPROFILE: home, LOCALAPPDATA: home, APPDATA: home, TMP: home, TEMP: home, TMPDIR: home,
+    DSH_HOME: dsh, DSH_TELEMETRY_DISABLED: '1', DEEPSEEK_BASE_URL: url, DEEPSEEK_API_KEY: 'offline-test-only',
+    HTTP_PROXY: url, HTTPS_PROXY: url, NO_PROXY: '127.0.0.1', NODE_USE_ENV_PROXY: '1',
+  };
+  if (withBili) stageBili(dsh, url);
+  fs.writeFileSync(path.join(dsh, 'dispatch-config.json'), JSON.stringify({ agent, desktop, attachToWorkspaces: false }));
+  const runtime = resolveRuntime({ desktop }, 'desktop');
+  console.log('Desktop ' + runtime.version + ' / local mock ' + url);
+  await seed(runtime);
+  await run('PRESET_SECOND', sessionId);
+  assert.equal(requests.length, 2);
+  assert.match(JSON.stringify(requests[1].messages), /PRESET_FIRST.*MOCK_REPLY_1.*PRESET_SECOND/);
+  console.log('OK: explicit session ID preserved the preset and its history');
+  const first = await run('HEADLESS_FIRST');
+  const id = first.match(/session-[\w-]+/)?.[0];
+  assert.ok(id && id !== sessionId, first);
+  await run('HEADLESS_SECOND', id);
+  assert.equal(requests.length, 4);
+  assert.match(JSON.stringify(requests[3].messages), /HEADLESS_FIRST.*MOCK_REPLY_3.*HEADLESS_SECOND/);
+  assert.doesNotMatch(JSON.stringify(requests[3].messages), /PRESET_FIRST/);
+  console.log('OK: headless session resumed independently with its own history');
+  assert.equal(resolveDesktopSession({ id }).title, title);
+  await run('HEADLESS_THIRD', id, true);
+  assert.equal(requests.length, 5);
+  assert.match(JSON.stringify(requests[4].messages), /HEADLESS_SECOND.*MOCK_REPLY_4.*HEADLESS_THIRD/);
+  console.log('OK: exact generated title resumed the same ID without an explicit directory');
+  if (withBili) {
+    await run('HEADLESS_COMPRESS', id);
+    await run('HEADLESS_VERIFY', id);
+    assert.equal(requests.length, 8);
+    for (const body of requests.slice(1)) {
+      assert.ok(body.tools.some(t => t.name === 'compress') && body.tools.some(t => t.name === 'decompress'));
+    }
+    assert.match(JSON.stringify(requests[5].messages), /FOLD_ORIGINAL/);
+    for (const body of requests.slice(6)) {
+      const messages = JSON.stringify(body.messages);
+      assert.doesNotMatch(messages, /FOLD_ORIGINAL/);
+      assert.match(messages, /FOLD_SUMMARY/);
+      assert.match(messages, /TAIL_UNCHANGED/);
+    }
+    console.log('OK: Bili replaced the old text with a summary and kept it folded across CLI invocations');
+  }
+  for (const body of requests) {
+    assert.equal(body.model, agent.model);
+    assert.equal(body.output_config?.effort, agent.reasoningEffort);
+    assert.match(JSON.stringify(body.messages), /domain-probe/);
+  }
+  console.log('OK: both profiles advertised the temporary DSH skill and requested max reasoning');
+} catch (error) {
+  if (fs.existsSync(stderrPath)) console.error(fs.readFileSync(stderrPath, 'utf8').slice(-1800));
+  throw error;
+} finally {
+  server.close();
+  server.closeAllConnections();
+  process.chdir(path.dirname(home));
+  // Let Bili's detached watchdog observe process exit and release SQLite files.
+  if (withBili) await new Promise(resolve => setTimeout(resolve, 15000));
+  fs.rmSync(home, { recursive: true, force: true, maxRetries: 3 });
+}

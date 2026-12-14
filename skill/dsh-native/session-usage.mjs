@@ -13,14 +13,16 @@ export function dshHome() {
   return process.env.DSH_HOME || path.join(os.homedir(), '.dsh');
 }
 
-function findLog(dir, id) {
+export function findLog(dir, id) {
   let entries;
   try { entries = fs.readdirSync(dir, { withFileTypes: true }); } catch { return null; }
   for (const e of entries) {
     if (!e.isDirectory()) continue;
     const f = path.join(dir, e.name);
     if (e.name === id) {
-      const logs = fs.readdirSync(f).filter((n) => /^session\.v\d+\.jsonl(\.zstd)?$/.test(n)).sort();
+      const generation = (n) => Number(n.match(/\.v(\d+)\./)?.[1] ?? 0);
+      const logs = fs.readdirSync(f).filter((n) => /^session(?:\.v\d+)?\.jsonl(\.zstd)?$/.test(n))
+        .sort((a, b) => generation(a) - generation(b));
       if (logs.length) return path.join(f, logs[logs.length - 1]);
     }
     const hit = findLog(f, id);
@@ -31,7 +33,7 @@ function findLog(dir, id) {
 
 // The log is a run of concatenated zstd frames. Split at the frame magic; when a split
 // lands inside a frame (the magic bytes can occur in compressed data), widen the segment.
-function decompressFrames(raw) {
+export function decompressFrames(raw) {
   if (typeof zlib.zstdDecompressSync !== 'function') {
     throw new Error('this Node.js has no zstd support (need 22.15+ / 23.8+)');
   }
@@ -79,6 +81,6 @@ export function sessionUsage(id) {
   return totals;
 }
 
-if (process.argv[1] && fileURLToPath(import.meta.url) === fs.realpathSync(process.argv[1])) {
+if (process.argv[1] && process.argv[1] !== '-' && fileURLToPath(import.meta.url) === fs.realpathSync(process.argv[1])) {
   console.log(JSON.stringify(sessionUsage(process.argv[2])));
 }

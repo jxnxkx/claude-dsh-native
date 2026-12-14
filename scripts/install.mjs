@@ -1,35 +1,111 @@
 #!/usr/bin/env node
-// Install the skill into Claude Code and create the config file if it does not exist yet.
-//
-//   node scripts/install.mjs            -> ~/.claude/skills/dsh-native (user-level skill)
-//   node scripts/install.mjs <dir>      -> <dir>/dsh-native, e.g. <project>/.claude/skills
-//
-// Existing skill files are overwritten; an existing config file is left alone.
+// Install a copy for either agent, keeping its config and the DSH profiles separate.
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { parseArgs } from 'node:util';
 import { fileURLToPath } from 'node:url';
 
-const repo = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
-const src = path.join(repo, 'skill', 'dsh-native');
-const skillsDir = process.argv[2] ? path.resolve(process.argv[2]) : path.join(os.homedir(), '.claude', 'skills');
-const dest = path.join(skillsDir, 'dsh-native');
+const src = fileURLToPath(new URL('../skill/dsh-native/', import.meta.url));
+const home = os.homedir();
+const dshHome = process.env.DSH_HOME || path.join(home, '.dsh');
+const cfg = path.resolve(process.env.DS_DISPATCH_CONFIG || path.join(dshHome, 'dispatch-config.json'));
+const roots = {
+  claude: path.join(home, '.claude', 'skills'),
+  codex: path.join(home, '.agents', 'skills'),
+};
+const help = `Usage: node scripts/install.mjs [--target claude|codex|both | <skills-dir>] [--dry-run]
 
-const [major, minor] = process.versions.node.split('.').map(Number);
-if (major < 22 || (major === 22 && minor < 19)) {
-  console.warn(`warning: Node ${process.versions.node}; dsh needs Node 22.19+ or 24+`);
+  claude    ~/.claude/skills/dsh-native (default)
+  codex     ~/.agents/skills/dsh-native
+  both      Install in both locations
+  --dry-run Show planned changes without writing files
+
+Existing dispatch settings are kept. Replaced skill files are backed up under ~/.dsh-native-backups/.`;
+
+// Include existing symlinks/junctions even when the destination is new.
+function realDestination(file) {
+  if (fs.existsSync(file)) return fs.realpathSync.native(file);
+  const parent = path.dirname(file);
+  if (parent === file) throw new Error('inaccessible directory: ' + file);
+  return path.join(realDestination(parent), path.basename(file));
 }
 
-fs.mkdirSync(dest, { recursive: true });
-for (const f of fs.readdirSync(src)) fs.copyFileSync(path.join(src, f), path.join(dest, f));
-console.log(`skill installed: ${dest}`);
+// Never write the skill or a new dispatch config into a DSH profile.
+function checkPath(file) {
+  const rel = path.relative(realDestination(path.resolve(dshHome, 'profiles')), realDestination(file));
+  if (!path.isAbsolute(rel) && rel !== '..' && !rel.startsWith('..' + path.sep)) {
+    throw new Error('refusing to install in a DSH profile: ' + file);
+  }
+}
 
-const dshHome = process.env.DSH_HOME || path.join(os.homedir(), '.dsh');
-const cfg = process.env.DS_DISPATCH_CONFIG || path.join(dshHome, 'dispatch-config.json');
-if (fs.existsSync(cfg)) {
-  console.log(`config kept:     ${cfg}`);
-} else {
+function install(dest, dryRun) {
+  const changed = [];
+  const replaced = [];
+  for (const name of fs.readdirSync(src)) {
+    const file = path.join(dest, name);
+    const stat = fs.lstatSync(file, { throwIfNoEntry: false });
+    if (stat) {
+      if (!stat.isFile()) throw new Error('expected a regular file: ' + file);
+      if (fs.readFileSync(path.join(src, name)).equals(fs.readFileSync(file))) continue;
+      if (stat.nlink > 1) throw new Error('refusing to overwrite a hard-linked file: ' + file);
+      replaced.push(name);
+    }
+    changed.push(name);
+  }
+  if (!changed.length) return console.log('skill unchanged: ' + dest);
+
+  if (replaced.length) {
+    // Keep backups outside both agents' skill search paths.
+    const root = path.join(home, '.dsh-native-backups');
+    checkPath(root);
+    if (dryRun) console.log('would back up: ' + root);
+    else {
+      fs.mkdirSync(root, { recursive: true, mode: 0o700 });
+      const backup = fs.mkdtempSync(path.join(root, Date.now() + '-'));
+      for (const name of replaced) fs.copyFileSync(path.join(dest, name), path.join(backup, name));
+      console.log('skill backup: ' + backup);
+    }
+  }
+  if (dryRun) return console.log('would install: ' + dest);
+  fs.mkdirSync(dest, { recursive: true });
+  for (const name of changed) fs.copyFileSync(path.join(src, name), path.join(dest, name));
+  console.log('skill installed: ' + dest);
+}
+
+function main() {
+  const { values, positionals } = parseArgs({
+    options: {
+      target: { type: 'string' },
+      'dry-run': { type: 'boolean' },
+      help: { type: 'boolean', short: 'h' },
+    },
+    allowPositionals: true,
+  });
+  if (values.help) return console.log(help);
+  const target = values.target ?? 'claude';
+  if (positionals.length > 1 || (positionals.length && (values.target !== undefined || !positionals[0]))) {
+    throw new Error('pass one <skills-dir> or --target, not both');
+  }
+  if (!['claude', 'codex', 'both'].includes(target)) throw new Error('expected --target claude|codex|both');
+  const dirs = positionals.length ? positionals : target === 'both' ? Object.values(roots) : [roots[target]];
+  const destinations = dirs.map((dir) => path.resolve(dir, 'dsh-native'));
+  const dryRun = values['dry-run'];
+  destinations.forEach(checkPath);
+  if (!fs.existsSync(cfg)) checkPath(cfg);
+  const [major, minor] = process.versions.node.split('.').map(Number);
+  if (major < 22 || (major === 22 && minor < 19)) {
+    console.warn('warning: this dispatch skill requires Node 22.19+');
+  }
+  for (const dest of destinations) install(dest, dryRun);
+  if (fs.existsSync(cfg)) return console.log('config kept: ' + cfg);
+  if (dryRun) return console.log('would create config: ' + cfg);
   fs.mkdirSync(path.dirname(cfg), { recursive: true });
-  fs.copyFileSync(path.join(src, 'dispatch-config.example.json'), cfg);
-  console.log(`config created:  ${cfg}`);
+  fs.copyFileSync(path.join(src, 'dispatch-config.example.json'), cfg, fs.constants.COPYFILE_EXCL);
+  console.log('config created: ' + cfg);
+}
+
+try { main(); } catch (error) {
+  console.error('install: ' + error.message);
+  process.exitCode = 1;
 }

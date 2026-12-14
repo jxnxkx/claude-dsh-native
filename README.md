@@ -2,13 +2,11 @@
 
 [English](README.en.md) | 中文
 
-> Claude 规划，DeepSeek Harness 执行：原生驱动真正的 dsh 智能体，而不只是调 API，支持会话接续和费用估算。
+> 在 Claude Code 或 Codex 中，让本机 DeepSeek Harness 执行任务，按目录、对话标题或 ID 接续，汇总工具调用、Token 用量和费用估算。
 
-> **非官方项目，与 DeepSeek 无关。**
+这是一个非官方项目。Windows 上优先使用 [DeepSeek Harness Desktop](https://github.com/deepseek-ai/deepseek-harness) 随附的命令行程序。普通派发走 `headless`，已有桌面预设的对话走 `sdk-preset`。两者各自启动进程，使用相同的 DSH 用户数据目录。
 
-一个 Claude Code skill：**Claude 负责规划、拆分和验收，本机的 [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness)（`dsh --profile headless`）负责执行。**
-
-Claude 把任务写成任务书，用 `ds-task.mjs` 交给 dsh；dsh 作为一个完整的 agent 在指定目录里读文件、改代码、跑命令，做完后脚本汇总状态、工具调用、DeepSeek 的回答，以及本次的 token 用量、缓存命中率和费用估算，Claude 再去验收。
+安装后可以直接说「让 DeepSeek 接着桌面端的『数据清洗方案』继续，按上次讨论的步骤检查测试结果」。标题重名时，先用工作目录或 ID 确认具体对话。
 
 ```
 === DeepSeek 任务结果 ===
@@ -25,11 +23,11 @@ Claude 把任务写成任务书，用 `ds-task.mjs` 交给 dsh；dsh 作为一�
 
 ## 和直接调 API 的委派工具有什么不同
 
-[handoff](https://github.com/dazuiba/handoff)、[claude-delegator-deepseek-mcp](https://github.com/fjgbue/claude-delegator-deepseek-mcp) 这类工具把一段提示词发给 DeepSeek API，拿回一段文本，读文件、改文件、跑命令还是 Claude 自己来。
+[handoff](https://github.com/dazuiba/handoff)、[claude-delegator-deepseek-mcp](https://github.com/fjgbue/claude-delegator-deepseek-mcp) 这类工具把一段提示词发给 DeepSeek API，拿回一段文本，读文件、改文件、跑命令还是 委派方自己来。
 
 这里的执行端是 DeepSeek Harness 本身，是一个完整的 agent：
 
-- 自己读文件、改文件、执行命令、跑测试，Claude 只看结果和 diff；
+- 自己读文件、改文件、执行命令、跑测试，Claude Code 或 Codex 检查结果和 diff；
 - 有会话：同一个项目的后续任务接续同一个 dsh 会话，DeepSeek 记得已经读过的文件和做过的事，不用重读，历史部分走 DeepSeek 的上下文缓存；
 - 有 dsh 自己的权限模式和沙箱（`read-only` / `workspace-write` / `danger-full-access`）；
 - 会读取项目里的 `AGENTS.md` / `CLAUDE.md`，项目约定两边共用；
@@ -40,33 +38,58 @@ Claude 把任务写成任务书，用 `ds-task.mjs` 交给 dsh；dsh 作为一�
 ## 功能
 
 - **按项目接续会话**：按 `--workdir` 记住每个项目的"当前会话"，默认接续；也支持 `--new-session`（新开并设为当前）、`--one-off`（临时新开，不改当前会话，适合并行任务）、`--session-id`（接续指定会话）。
-- **会话被锁时自动新开**：dsh 每个会话同一时间只允许一个写入方。接续时如果报 `already owned by an active write handle`，自动改为新开一次，当前会话保持不变；会话已不存在时新开并设为当前会话。
+- **按目录自动接续遇锁时可临时新开**：dsh 每个会话同一时间只允许一个写入方。仅按目录自动接续时，如果报 `already owned by an active write handle`，自动改为新开一次，当前会话保持不变；会话已不存在时新开并设为当前会话。
 - **用量和费用估算**：从 dsh 会话日志里读出本次的请求数、输入/缓存命中/输出 tokens，按配置的单价和高峰/闲时段估算人民币费用。
-- **编码安全**：任务文本按原始 UTF-8 字节写进 dsh 的 stdin，事件流（`--json`）原样落盘，不经过 shell 的编码转换。
-- **跨平台**：纯 Node，无依赖，Windows / macOS / Linux 通用。dsh 的位置从 PATH 或 `npm root -g` 自动查找；运行脚本的 Node 低于 22.19 时，自动改用 PATH 或 Homebrew 里更新的 Node 去跑 dsh（见下文 macOS 一节）。
+- **编码安全**：任务文本按原始 UTF-8 字节写进 dsh 的 stdin，headless 事件流（`--json`）原样落盘，SDK 模式仅记录本轮摘要事件，不经过 shell 的编码转换。
+- **跨平台**。派发工具使用 Node 内置模块。支持 Windows、macOS 和 Linux，具体运行时选择见安装说明。
 - **在 Desktop 里按项目显示**：派发的会话会排队登记，用 `open-desktop.mjs` 打开 Desktop 时自动挂到对应文件夹的工作区，不再全部堆在"未分组"里。见下文。
 - **日志**：每次运行写到 `~/.dsh/dispatch-logs/<时间戳>/`：`task.md`、`events.jsonl`、`answer.md`、`stderr.log`、`patch.yml`。
 
 ## 安装
 
-前提：Node 22.19+ 或 24+，已安装 [Claude Code](https://claude.com/claude-code)。
+运行派发脚本需要 Node.js 22.19+，推荐 Node 24。已有 Windows Desktop 并带有 `resources/runtime/cli/bin/dsh.cmd` 时，可以省去全局安装 dsh。也支持单独安装 `npm install -g @deepseek-ai/dsh`。独立 dsh 0.3.0-rc.2 要求 Node `^24.22.3 || >=26.13.1`，Desktop 自带匹配的运行环境。
 
 ```bash
-npm install -g @deepseek-ai/dsh
 git clone https://github.com/jxnxkx/claude-dsh-native.git
 cd claude-dsh-native
-node scripts/install.mjs
+node scripts/install.mjs --target both --dry-run
+node scripts/install.mjs --target both
 ```
 
-`install.mjs` 把 `skill/dsh-native/` 复制到 `~/.claude/skills/dsh-native/`（**会覆盖同名目录**），并在 `~/.dsh/dispatch-config.json` 不存在时创建一份默认配置。只想装到某个项目里：`node scripts/install.mjs <项目>/.claude/skills`。
+用 `--target claude`（默认）安装到 `~/.claude/skills/dsh-native/`，用 `--target codex` 安装到 `~/.agents/skills/dsh-native/`。也可传单个技能父目录。安装器把将被替换的文件备份到 `~/.dsh-native-backups/`，保留已有 `dispatch-config.json`，只在缺失时创建默认配置。它不会安装 DSH 插件或修改 Profile。
 
-装好后在 Claude Code 里说"把这个任务派给 DeepSeek"之类的话即可。也可以直接手动运行：
+下面的示例从仓库根目录运行。安装后也可换成对应的技能目录。
 
 ```bash
-node ~/.claude/skills/dsh-native/ds-task.mjs --workdir ./my-project --task "跑一下测试，修好失败的用例"
+node skill/dsh-native/ds-task.mjs --dry-run
+node skill/dsh-native/ds-task.mjs --list-sessions --workdir ./my-project
+node skill/dsh-native/ds-task.mjs --session-title "数据清洗方案" --dry-run
+node skill/dsh-native/ds-task.mjs --session-title "数据清洗方案" --task "沿用之前的数据口径，核对汇总表"
+node skill/dsh-native/ds-task.mjs --session-id session-xxx --task "继续检查测试结果"
+node skill/dsh-native/ds-task.mjs --runtime desktop --workdir ./my-project --task "运行测试"
 ```
 
-完整参数见 `--help`。
+### 选择运行时和对话
+
+- `--runtime auto` 默认优先探测桌面包里的命令行程序，未找到可用版本时尝试 npm。显式设置的 `DSH_BIN` 在自动模式下仍指向独立 JS 入口。可用 `--runtime desktop` 或 `--runtime npm` 固定来源。选择完成后执行失败不会换另一套程序重跑。
+- Windows 直接用 `dsh.cmd` 对应的 Electron 程序、Node 模式和内置 `cli.js` 参数，不经过命令解释器。桌面更新后下次调用会重新探测。macOS 仅在检测到匹配的应用布局时使用内置运行时，Linux 使用独立 CLI。
+- `--dry-run` 输出选择的运行时、Profile、工作目录、会话 ID、权限和插件登记状态，不启动任务。`--list-sessions` 只输出本机索引里的会话元数据。可用 `--workdir` 限定项目，避免展示无关项目的标题。
+- `--session-title` 精确匹配本地会话索引。标题尚未入索引、改过名或同名时，用 `--session-id`。能确定目录就无需再传 `--workdir`。明确指定标题或 ID 时，写入锁冲突、目录不符、会话不存在、子会话等情况均停止。不会悄悄新开，也不改项目的默认会话。
+- DSH 0.3 的 `headless` 无法直接恢复带 Agent 预设的会话。这时脚本通过 `sdk-preset` 的 `session/resume` 恢复原 ID，核对目录后才发送任务。需要配置 `agent.provider` 和 `agent.model`。DSH 会记录模型选择，显式 `--mode` 也可能持久改变会话权限。默认保留指定会话既有权限，若发现权限超出派发配置则要求显式选择。新建任务和按项目自动接续按派发配置运行。
+- `maxToolLines: 40` 只截短屏幕上的工具清单，日志仍保留。工具数量、接续次数和 20 万 Token 这三个数值都不会触发脚本切换会话。模型窗口、原生压缩和实际费用仍受 DSH 与模型限制。
+
+### Skills 和 Bili Context
+
+两个执行 Profile 都能发现 `~/.dsh/skills/` 中的技能。插件按 Profile 登记。桌面插件是否已经注册，可对照 `--dry-run` 中的 `billionContext`。其中 `listed` 只表示已登记并找到包，`desktop-overlay` 表示本次计划使用桌面插件。
+
+```bash
+node skill/dsh-native/ds-task.mjs --runtime desktop --with-bili --workdir ./my-project --dry-run
+node skill/dsh-native/ds-task.mjs --runtime desktop --with-bili --session-title "数据清洗方案" --task "继续核对上次的异常记录"
+```
+
+`--with-bili` 是按次启用的实验功能。请只使用可信的 [billion-context](https://github.com/ranxianglei/billion-context) 安装包。已在目标 Profile 登记时直接使用，否则从 Desktop 已登记的本地包引用原生插件入口及压缩策略。只生成本次的 `--patch`，不复制整份桌面配置，不改现有的 `cordis.patch.yml`。目前支持 DSH `0.3.0-rc.2` 的标准 Profile 布局，缺包、禁用、版本或配置冲突时拒绝注入。要持续使用可在派发配置中设 `"withBili": true`。临时跳过派发器注入用 `--no-bili-overlay`，它不会停用 Profile 本身已有的插件。
+
+插件可能启动本地代理、写入会话缓存并检查更新。临时接入时默认指定 `~/.dsh/dispatch-bili/<profile>/sessions` 作为插件存储目录，尊重已有 `BILI_SESSIONS_DIR`。接入会调整 DSH 原生压缩策略。请先用独立的测试会话验证，勿将插件登记或补丁生成视为已完成折叠。
 
 ### macOS
 
@@ -92,7 +115,7 @@ node ~/.claude/skills/dsh-native/open-desktop.mjs --create-shortcut
 
 **dsh 0.2.1 起，headless 默认不读取 Desktop/网页版保存的凭据**（`~/.dsh/.credentials.yaml`），只读环境变量和 `.env`。三选一：
 
-1. 设置环境变量 `DEEPSEEK_API_KEY`（启动 Claude Code 的那个环境里）。
+1. 设置环境变量 `DEEPSEEK_API_KEY`（启动 Claude Code 或 Codex 的环境里）。
 2. 写进 `.env`：dsh 会读 `~/.dsh/.env`（推荐，不会跟着仓库走）和工作目录下的 `.env`（放这里的话记得加进 `.gitignore`），内容为 `DEEPSEEK_API_KEY=...`。
 3. 复用 Desktop/网页版保存的 Key：在配置里设 `"reuseSavedCredentials": true`，脚本会在每次运行的 patch 里重新启用 `credentials`、`authorization`、`deepseek-account` 三个插件。也可以自己写进 `~/.dsh/profiles/headless/cordis.patch.yml`：
 
@@ -109,6 +132,8 @@ node ~/.claude/skills/dsh-native/open-desktop.mjs --create-shortcut
 
 没配好时，输出里会有一行提示。脚本本身从不读取或打印 Key。
 
+通过 `sdk-preset` 恢复对话时，若没有开启 `reuseSavedCredentials`，本次补丁会显式禁用上述三个凭据插件。脚本不会修改原有认证文件。
+
 ## 配置文件
 
 `~/.dsh/dispatch-config.json`（或环境变量 `DS_DISPATCH_CONFIG` 指定的路径），样例见 [`dispatch-config.example.json`](skill/dsh-native/dispatch-config.example.json)。没写的字段用默认值。
@@ -117,10 +142,12 @@ node ~/.claude/skills/dsh-native/open-desktop.mjs --create-shortcut
 | --- | --- | --- |
 | `lang` | `zh` | 输出语言，`zh` 或 `en` |
 | `permissionMode` | `workspace-write` | 默认权限，`--mode` 可临时覆盖 |
-| `agent` | `{"provider":"deepseek-official","model":"deepseek-flash","reasoningEffort":"max"}` | 写进每次运行的 `--patch`，**整体替换** headless profile 里 `agent-default-model` 的配置；思考强度可选 `off / low / high / max`。设为 `null` 则完全沿用 profile |
+| `agent` | `{"provider":"deepseek-official","model":"deepseek-flash","reasoningEffort":"max"}` | 写进每次运行的 `--patch`，**整体替换** headless profile 里 `agent-default-model` 的配置；思考强度可选 `off / low / high / max`。设为 `null` 时 headless 沿用 Profile，sdk-preset 需显式指定 provider 和 model |
 | `reuseSavedCredentials` | `false` | 见上一节 |
 | `maxToolLines` | `40` | 汇总里列出的工具调用条数 |
-| `contextWarnTokens` | `200000` | 当前上下文超过这个值时，输出里提示可以 `--new-session`。装了上下文折叠或回放插件的话，可以调高，或设为 `0` 关掉 |
+| `withBili` | `false` | 为每次派发启用与 `--with-bili` 相同的插件检查和补丁。 |
+| `runtime` | `auto` | 桌面优先，也可指定 `desktop` 或 `npm` |
+| `contextWarnTokens` | `0` | 正数开启提醒，不换会话。原配置保留 |
 | `attachToWorkspaces` | `true` | 把派发的会话记进待登记队列，供 `open-desktop.mjs` 挂到 Desktop 的工作区 |
 | `nodePath` | `null` | 用来跑 dsh 的 Node（需 22.19+）。`null` 时：运行脚本的 Node 够新就用它，否则从 PATH 和常见安装位置找。环境变量 `DSH_NODE` 优先 |
 | `desktop` | 见下文 | `path`（Desktop 程序位置）、`processName`（用来判断它是否在运行；macOS 上默认留空，按 .app 包路径判断）、`webPort`（`dsh web` 的端口，默认 3080）。值为 `null` 时用平台默认 |
@@ -139,7 +166,9 @@ node ~/.claude/skills/dsh-native/open-desktop.mjs --create-shortcut
 
 只读调研类任务可以用 `--mode read-only`。
 
-## 会话锁和 GUI（实测结论）
+## 会话锁和 GUI（0.2.1 历史实测）
+
+下面记录旧版行为。新版锁释放情况需单独验证。显式按标题或 ID 接续失败后会停止，以下自动新开说明只适用于按项目自动接续。
 
 - 每个会话同一时间只能有一个写入方。**Desktop 或网页版只要点开过某个会话，就一直占着它的写入锁**：切到别的会话、关掉网页标签页都不释放，只有完全退出 Desktop（包括托盘图标）或停掉 `dsh web` 服务才释放。这时派发会自动新开会话（任务照样完成，只是这次没有接续）。
 - macOS 实测：只是点开会话不一定马上占锁，在会话里发过消息后就一直占着（持有者是 Desktop 内置的 dsh 后端进程），⌘Q 后释放。锁用的是 `flock(2)`，dsh 自带 darwin-arm64 的原生插件，不用另外装。
@@ -152,7 +181,7 @@ Desktop 按工作区（文件夹）分组显示会话，名单存在 `~/.dsh/sto
 
 本项目的做法：
 
-1. `ds-task.mjs` 每次跑完，把 `{sessionId, workDir}` 追加到 `~/.dsh/dispatch-pending-attach.json`。
+1. `ds-task.mjs` 处理普通派发时，把 `{sessionId, workDir}` 追加到 `~/.dsh/dispatch-pending-attach.json`。
 2. **先完全退出 Desktop（Windows 包括托盘图标；macOS 要 ⌘Q，关窗不算），并停掉 `dsh web`**，然后运行：
 
    ```bash
@@ -189,6 +218,11 @@ Desktop 的位置默认是：Windows `%LOCALAPPDATA%\Programs\DeepSeek Harness\D
 
 ## 已测试的版本
 
+- Windows，Desktop 内置 dsh 0.3.0-rc.2，系统 Node 24.15。使用临时目录和本机模拟模型验证普通会话、带标准预设会话、中文标题、ID、历史内容、技能发现和 max 请求参数。测试使用模拟回复，不产生模型调用费用。
+- 可选的 `--with-bili` 测试会运行已安装插件的临时副本。用 billion-context 0.1.219 在两种 Profile 里检查工具注册，在 headless 中由模拟模型调用 `compress`，断言后续请求保留摘要和近期消息，旧原文消失。未测真实模型何时主动折叠或能节省多少费用。
+
+较早版本的实测记录如下。
+
 - `@deepseek-ai/dsh` 0.2.1-rc.3（命令行版与 Desktop 同版本），模型 `deepseek-flash`（DeepSeek-V4.1-Flash-1017）
 - Node 24.15，Windows 10（PowerShell 5.1 与 Git Bash）
 - Node 24.22.1（Homebrew `node@24`）和 22.16（只运行脚本，dsh 自动改用 24），macOS 26.5（Apple Silicon，APFS 不区分大小写），Desktop 0.2.1-rc.3（`com.deepseek.dsh`），账号登录（`deepseek-account`）
@@ -200,6 +234,10 @@ dsh 是开发者预览版，事件格式、profile 插件 id、会话日志格�
 
 ```bash
 node --test
+# 已安装 Desktop 时，可执行隔离的本机集成测试
+node scripts/smoke-desktop.mjs
+# 需要本机 Desktop 安装了可信的 billion-context
+node scripts/smoke-desktop.mjs --with-bili
 ```
 
 ## 许可证

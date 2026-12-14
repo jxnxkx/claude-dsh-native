@@ -1,5 +1,7 @@
 {
   "lang": "zh",
+  "runtime": "auto",
+  "withBili": false,
   "permissionMode": "workspace-write",
   "agent": {
     "provider": "deepseek-official",
@@ -8,7 +10,7 @@
   },
   "reuseSavedCredentials": false,
   "maxToolLines": 40,
-  "contextWarnTokens": 200000,
+  "contextWarnTokens": 0,
   "attachToWorkspaces": true,
   "nodePath": null,
   "desktop": {
