@@ -22,7 +22,7 @@
     "currency": "CNY",
     "unit": "per 1M tokens",
     "source": "https://api-docs.deepseek.com/zh-cn/quick_start/pricing",
-    "checked": "2026-10-24",
+    "checked": "2026-12-15",
     "timeZone": "Asia/Shanghai",
     "peak": { "cacheHit": 0.04, "cacheMiss": 2, "output": 8 },
     "offPeak": { "cacheHit": 0.02, "cacheMiss": 1, "output": 4 },

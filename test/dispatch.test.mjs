@@ -5,6 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
+import { saveBiliChoice } from '../skill/dsh-native/bili.mjs';
 
 const cli = fileURLToPath(new URL('../skill/dsh-native/ds-task.mjs', import.meta.url));
 function fixture(t) {
@@ -36,11 +37,15 @@ const send = frame => console.log(JSON.stringify(frame));
 if (args[1] === 'headless') {
   const text = fs.readFileSync(0, 'utf8');
   record({args,text,patch:fs.readFileSync(args[args.indexOf('--patch')+1],'utf8')});
-  if (process.env.FAIL) { send({type:'error',message:process.env.FAIL});process.exitCode=1; }
+  if (process.env.FAIL) {
+    if (process.env.LOCK_STDERR) console.error('dsh: session "foo" is already owned by an active write handle');
+    send({type:'error',message:process.env.FAIL});process.exitCode=1;
+  }
   else {
-    const sessionId = args.includes('--session-id') ? args[args.indexOf('--session-id')+1] : 'new';
+    const sessionId = process.env.RETURN_ID || (args.includes('--session-id') ? args[args.indexOf('--session-id')+1] : 'new');
     send({type:'session',sessionId});
     send({type:'status',phase:'turn_start'});
+    if (process.env.TRUNCATED) process.exit(0);
     for(let i=0;i<42;i++) send({type:'tool_call', tool:'Read', n:i});
     send({type:'status',phase:'turn_end',reason:{kind:'completed'}});
     send({type:'final',sessionId,text:'answer'});
@@ -80,10 +85,14 @@ test('inspect or list sessions without starting DSH or writing dispatch logs', t
   assert.equal(info.agent.reasoningEffort, 'max');
   assert.equal(info.reuseSavedCredentials, true);
   assert.equal(info.contextWarnTokens, 0);
+  assert.equal(info.biliSource, 'config');
+  assert.equal(info.withBili, false);
+  assert.equal(info.biliChange, false);
   assert.equal(JSON.parse(f.run('--list-sessions','--workdir',f.cwd).stdout).length, 1);
   assert.equal(f.run('--session-title','第一次讨论','--new-session','--task','x').status,2);
   assert.equal(f.run('--session-id','','--task','x').status,2);
   assert.equal(fs.existsSync(path.join(f.home,'dispatch-logs')),false);
+  assert.equal(fs.existsSync(path.join(f.home,'dispatch-bili')),false);
 });
 
 test('an indexed Desktop title resumes its preset under the same ID before sending text', t => {
@@ -111,11 +120,14 @@ test('a locked Desktop session or a changed working directory never receives a p
   const r = f.run('--session-id','pinned','--mode','read-only','--task','不要执行');
   assert.equal(r.status,1,r.stderr);
   assert.match(r.stdout,/active write handle/);
+  assert.match(r.stdout,/会话写入锁被占用.*原会话 ID 重试/);
+  if (process.platform === 'win32') assert.match(r.stdout,/系统托盘完全退出/);
   assert.equal(f.calls()[1].params.permissionMode,'read-only');
   delete f.env.FAIL;
   f.env.OTHER_DIR = f.home;
   assert.equal(f.run('--session-title','工作计划','--task','不要执行').status,1);
   assert.ok(f.calls().every(x => x.method && x.method !== 'session/prompt'));
+  assert.equal(fs.existsSync(path.join(f.home,'dispatch-bili')),false);
 });
 
 test('explicit headless ID remains pinned when DSH reports a locked or missing session', t => {
@@ -126,6 +138,7 @@ test('explicit headless ID remains pinned when DSH reports a locked or missing s
     const r = f.run('--workdir',f.cwd,'--session-id','foo','--task','continue');
     assert.equal(r.status,1,r.stderr);
     assert.match(r.stdout,/未切换到新会话/);
+    assert.equal(r.stdout.includes('会话写入锁被占用'), failure.includes('active write handle'));
   }
   assert.equal(f.calls().length,2);
   assert.ok(f.calls().every(x => x.args.includes('foo')));
@@ -170,7 +183,7 @@ test('a saved desktop session with broader permissions is stopped before resumin
   assert.equal(fs.existsSync(path.join(f.home,'dispatch-logs')),false);
 });
 
-test('Bili is opt-in, supports a persistent default, and can be skipped for one dispatch', t => {
+test('Bili is opt-in and an explicit skip overrides a true config without changing it on preview', t => {
   const f = fixture(t);
   fs.writeFileSync(f.bin, fakeRunner);
   fs.writeFileSync(f.env.DS_DISPATCH_CONFIG, JSON.stringify({ withBili: true }));
@@ -180,4 +193,75 @@ test('Bili is opt-in, supports a persistent default, and can be skipped for one 
   assert.equal(f.run('--no-bili-overlay','--dry-run').status, 0);
   assert.equal(f.run('--no-bili-overlay','--with-bili','--dry-run').status, 2);
   assert.equal(fs.existsSync(path.join(f.home, 'dispatch-logs')), false);
+});
+
+test('a flag overrides a saved choice only after success with the requested ID', t => {
+  const f = fixture(t);
+  fs.writeFileSync(f.bin, fakeRunner);
+  fs.writeFileSync(f.env.DS_DISPATCH_CONFIG, JSON.stringify({ lang: 'en' }));
+  saveBiliChoice(f.home, 'foo', true);
+  const opts = ['--workdir', f.cwd, '--session-id', 'foo', '--no-bili-overlay'];
+  const preview = () => JSON.parse(f.run(...opts, '--dry-run').stdout);
+  assert.equal(preview().biliSource, 'flag');
+  assert.equal(preview().biliChange, true);
+  f.env.FAIL = 'resume failed';
+  f.env.LOCK_STDERR = '1';
+  const locked = f.run(...opts, '--task', 'fail');
+  assert.equal(locked.status, 1);
+  assert.match(locked.stdout, /session write lock.*original session ID/);
+  assert.equal(preview().biliChange, true);
+  delete f.env.FAIL;
+  delete f.env.LOCK_STDERR;
+  f.env.RETURN_ID = 'other';
+  assert.equal(f.run(...opts, '--task', 'wrong id').status, 1);
+  assert.equal(preview().biliChange, true);
+  delete f.env.RETURN_ID;
+  f.env.TRUNCATED = '1';
+  const truncated = f.run(...opts, '--task', 'incomplete turn');
+  assert.equal(truncated.status, 1);
+  assert.match(truncated.stdout, /did not confirm turn completion/);
+  assert.equal(preview().biliChange, true);
+  delete f.env.TRUNCATED;
+  const r = f.run(...opts, '--task', 'ok');
+  assert.equal(r.status, 0, r.stderr);
+  assert.match(r.stdout, /prompt cache hit rate/);
+  assert.equal(preview().biliChange, false);
+  assert.equal(fs.readdirSync(path.join(f.home, 'dispatch-bili', 'choices')).length, 1);
+});
+
+test('a saved false survives a changed default and title, independently of project and other IDs', t => {
+  const f = fixture(t);
+  fs.writeFileSync(f.bin, fakeRunner);
+  f.add('sdk', '原来的名称', 'standard');
+  assert.equal(f.run('--session-title', '原来的名称', '--task', 'start').status, 0);
+  assert.equal(f.run('--workdir', f.cwd, '--task', 'start').status, 0);
+  f.add('sdk', '改过的名称', 'standard');
+  fs.writeFileSync(f.env.DS_DISPATCH_CONFIG, JSON.stringify({ withBili: true }));
+  for (const args of [['--session-title', '改过的名称'], ['--session-id', 'sdk'], ['--workdir', f.cwd]]) {
+    const r = f.run(...args, '--dry-run');
+    assert.equal(r.status, 0, r.stderr);
+    const info = JSON.parse(r.stdout);
+    assert.equal(info.withBili, false);
+    assert.equal(info.biliSource, 'session');
+  }
+  for (const args of [['--one-off'], ['--new-session'], ['--session-id', 'other']]) {
+    const r = f.run('--workdir', f.cwd, ...args, '--dry-run');
+    assert.equal(r.status, 1);
+    assert.match(r.stderr, /--with-bili.*--no-bili-overlay/);
+  }
+  assert.equal(f.calls().filter(c => c.args).length, 1);
+  assert.equal(fs.readdirSync(path.join(f.home, 'dispatch-bili', 'choices')).length, 2);
+});
+
+test('implicit resume never falls back for a missing plugin or the lock of another session', t => {
+  const f = fixture(t);
+  fs.writeFileSync(f.bin, fakeRunner);
+  const key = process.platform === 'win32' ? f.cwd.toLowerCase() : f.cwd;
+  fs.writeFileSync(f.registry, JSON.stringify({ [key]: { sessionId: 'mine' } }));
+  f.env.FAIL = 'session "mine" could not load: preset not found';
+  f.env.LOCK_STDERR = '1';
+  const r = f.run('--workdir', f.cwd, '--task', 'continue');
+  assert.equal(r.status, 1);
+  assert.equal(f.calls().length, 1);
+  assert.equal(JSON.parse(fs.readFileSync(f.registry))[key].sessionId, 'mine');
 });

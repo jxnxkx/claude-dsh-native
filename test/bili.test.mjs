@@ -3,8 +3,9 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { pathToFileURL } from 'node:url';
-import { buildBiliOverlay } from '../skill/dsh-native/bili.mjs';
+import { fileURLToPath, pathToFileURL } from 'node:url';
+import { spawnSync } from 'node:child_process';
+import { buildBiliOverlay, resolveBiliChoice, saveBiliChoice } from '../skill/dsh-native/bili.mjs';
 
 const templates = {
   desktop: ['@deepseek-ai/dsh-base', '@deepseek-ai/dsh-web-app'],
@@ -44,6 +45,66 @@ function fixture(t) {
   }
   return { home, overlay, write, profile };
 }
+
+test('session choices are independent, survive a default change and reject corrupt metadata', (t) => {
+  const { home } = fixture(t);
+  saveBiliChoice(home, 'A', true);
+  const dir = path.join(home, 'dispatch-bili', 'choices');
+  const file = path.join(dir, fs.readdirSync(dir)[0]);
+  saveBiliChoice(home, 'a', false);
+  assert.equal(resolveBiliChoice(home, 'A', undefined, false).withBili, true);
+  assert.equal(resolveBiliChoice(home, 'a', undefined, true).withBili, false);
+  fs.writeFileSync(file, '{"withBili":"false"}');
+  assert.throws(() => resolveBiliChoice(home, 'A', undefined, false), /--with-bili or --no-bili-overlay/);
+  assert.equal(resolveBiliChoice(home, 'A', true, false).biliSource, 'flag');
+  saveBiliChoice(home, 'A', false);
+  assert.equal(resolveBiliChoice(home, 'A', undefined, true).withBili, false);
+  assert.equal(fs.readdirSync(dir).length, 2);
+});
+
+test('fallback rebuilds the Bili patch and environment for the new ID and leaves the old choice alone', (t) => {
+  const { home, profile, write } = fixture(t);
+  profile('desktop', 'enabled');
+  write('package.json', { name: '@deepseek-ai/dsh', version: '0.3.0-rc.2' });
+  const bin = write('lib/bin.mjs', `import fs from 'node:fs';
+    const args = process.argv;
+    const patch = fs.readFileSync(args[args.indexOf('--patch') + 1], 'utf8');
+    const dir = process.env.BILI_SESSIONS_DIR || null;
+    const send = e => console.log(JSON.stringify(e));
+    fs.appendFileSync('calls', JSON.stringify({ patch, dir }) + '\\n');
+    if (args.includes('--session-id')) {
+      send({ type: 'error', message: process.env.REASON });
+      process.exitCode = 1;
+    } else {
+      send({ type: 'session', sessionId: 'fresh' });
+      send({ type: 'status', phase: 'turn_start' });
+      send({ type: 'status', phase: 'turn_end', reason: { kind: 'completed' } });
+      send({ type: 'final', sessionId: 'fresh', text: 'ok' });
+    }`);
+  const cli = fileURLToPath(new URL('../skill/dsh-native/ds-task.mjs', import.meta.url));
+  const key = process.platform === 'win32' ? home.toLowerCase() : home;
+  const config = write('dispatch-config.json', { reuseSavedCredentials: true, attachToWorkspaces: false });
+  const reg = write('dispatch-sessions.json', { [key]: { sessionId: 'old' } });
+  saveBiliChoice(home, 'old', true);
+  for (const reason of ['session "old" is already owned by an active write handle', 'session old does not exist']) {
+    const env = { ...process.env, HOME: home, USERPROFILE: home, DSH_HOME: home, DSH_BIN: bin,
+      DSH_NODE: process.execPath, DS_DISPATCH_CONFIG: config, REASON: reason };
+    for (const key of Object.keys(env)) if (/^(BILI_|BILLION_CONTEXT_)/i.test(key)) delete env[key];
+    const r = spawnSync(process.execPath, [cli, '--workdir', home, '--task', 'continue'], {
+      cwd: home, env, encoding: 'utf8', windowsHide: true, timeout: 10000,
+    });
+    assert.equal(r.status, 0, r.stdout + r.stderr);
+    const [resume, fresh] = fs.readFileSync(path.join(home, 'calls'), 'utf8').trim().split('\n').slice(-2).map(JSON.parse);
+    assert.match(resume.patch, /bili-native/);
+    assert.equal(resume.dir, path.join(home, 'dispatch-bili', 'headless', 'sessions'));
+    assert.doesNotMatch(fresh.patch, /bili-native/);
+    assert.equal(fresh.dir, null);
+    for (const id of ['credentials', 'authorization', 'deepseek-account', 'max']) assert.ok(fresh.patch.includes(id));
+    assert.equal(JSON.parse(fs.readFileSync(reg))[key].sessionId, reason.includes('owned') ? 'old' : 'fresh');
+    assert.equal(resolveBiliChoice(home, 'old', undefined, false).withBili, true);
+    assert.equal(resolveBiliChoice(home, 'fresh', undefined, true).withBili, false);
+  }
+});
 
 test('headless emits two quoted file URLs and only its own compaction policy', (t) => {
   const { home, overlay, profile, write } = fixture(t);

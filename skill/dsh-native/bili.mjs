@@ -2,6 +2,7 @@
 // of an enabled profile dependency. Never execute plugin code during discovery.
 import fs from 'node:fs';
 import path from 'node:path';
+import { createHash, randomUUID } from 'node:crypto';
 import { pathToFileURL } from 'node:url';
 
 const BILI = 'billion-context';
@@ -14,6 +15,47 @@ const TEMPLATES = {
   headless: [BASE, '@deepseek-ai/dsh-headless'],
   'sdk-preset': [BASE, '@deepseek-ai/dsh-sdk-app', '@deepseek-ai/dsh-sdk-preset'],
 };
+
+// Keep a choice per DSH conversation, independent of the workdir's current
+// session. Hash opaque IDs to avoid path separators and case-folding collisions.
+function choiceFile(home, sid) {
+  const key = createHash('sha256').update(sid).digest('hex');
+  return path.join(home, 'dispatch-bili', 'choices', key + '.json');
+}
+
+export function resolveBiliChoice(home, sid, flag, defaultValue) {
+  let saved;
+  if (sid) {
+    const file = choiceFile(home, sid);
+    try {
+      saved = JSON.parse(fs.readFileSync(file, 'utf8'))?.withBili;
+      if (typeof saved !== 'boolean') throw new Error('invalid withBili');
+    } catch (err) {
+      if (err.code !== 'ENOENT' && flag === undefined) {
+        throw new Error('Cannot read Bili choice at ' + file + '. Specify --with-bili or --no-bili-overlay to replace it.');
+      }
+      saved = undefined;
+    }
+  }
+  const withBili = flag ?? saved ?? defaultValue;
+  return {
+    withBili,
+    biliSource: flag !== undefined ? 'flag' : saved !== undefined ? 'session' : 'config',
+    biliChange: saved !== undefined && saved !== withBili,
+  };
+}
+
+export function saveBiliChoice(home, sid, withBili) {
+  const file = choiceFile(home, sid);
+  fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
+  const tmp = file + '.' + randomUUID() + '.tmp';
+  try {
+    fs.writeFileSync(tmp, JSON.stringify({ withBili }) + '\n', { mode: 0o600, flag: 'wx' });
+    fs.renameSync(tmp, file);
+  } finally {
+    fs.rmSync(tmp, { force: true });
+  }
+}
 
 function fail(message) {
   throw new Error(`--with-bili: ${message}`);

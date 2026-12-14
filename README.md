@@ -13,9 +13,9 @@
 状态：完成（exit 0，用时 11s）— completed
 会话：session-…（接续）
 本次用量：1 次请求，输入 9571 tokens（缓存命中 9344，98%），输出 5；当前上下文约 9571 tokens
-费用估算：约 ¥0.0004（闲时价，北京时间 10-24 17:57；命中 ¥0.0002 + 未命中 ¥0.0002 + 输出 ¥0.0000；单价核对于 2026-10-24，以账单为准）
+费用估算：约 ¥0.0004（闲时价，北京时间 12-15 18:57，命中 ¥0.0002 + 未命中 ¥0.0002 + 输出 ¥0.0000，单价核对于 2026-12-15，以账单为准）
 目录：…（权限 workspace-write）
-日志：~/.dsh/dispatch-logs/20261024-175737-d78c38
+日志：~/.dsh/dispatch-logs/20261215-185737-d78c38
 工具调用：0 次
 --- DeepSeek 的回答 ---
 …
@@ -80,14 +80,29 @@ node skill/dsh-native/ds-task.mjs --runtime desktop --workdir ./my-project --tas
 
 ### Skills 和 Bili Context
 
-两个执行 Profile 都能发现 `~/.dsh/skills/` 中的技能。插件按 Profile 登记。桌面插件是否已经注册，可对照 `--dry-run` 中的 `billionContext`。其中 `listed` 只表示已登记并找到包，`desktop-overlay` 表示本次计划使用桌面插件。
+两个执行 Profile 都能发现 `~/.dsh/skills/` 中的技能。插件按 Profile 登记。在 Desktop 装了 [Bili Context](https://github.com/ranxianglei/billion-context) 后，`headless` 和 `sdk-preset` 不会自动继承它的设置。
+
+**建议从第一轮确定是否使用 Bili，同一会话尽量保持不变。** 一次真实模型测试中，半途启用 Bili 后，该轮缓存命中率从 98% 降到 51%，上下文增加约 5,700 tokens。这是一次观测，实际变化取决于会话内容。
 
 ```bash
-node skill/dsh-native/ds-task.mjs --runtime desktop --with-bili --workdir ./my-project --dry-run
-node skill/dsh-native/ds-task.mjs --runtime desktop --with-bili --session-title "数据清洗方案" --task "继续核对上次的异常记录"
+# 预检和首次派发都带上 --with-bili
+node skill/dsh-native/ds-task.mjs --runtime desktop --workdir ./my-project --new-session --with-bili --dry-run
+node skill/dsh-native/ds-task.mjs --runtime desktop --workdir ./my-project --new-session --with-bili --task "检查数据清洗方案"
+
+# 之后用上次输出的真实会话 ID，或者按目录、精确标题接续，省略开关
+node skill/dsh-native/ds-task.mjs --session-id session-EXAMPLE --dry-run
+node skill/dsh-native/ds-task.mjs --session-id session-EXAMPLE --task "继续核对异常记录"
 ```
 
-`--with-bili` 是按次启用的实验功能。请只使用可信的 [billion-context](https://github.com/ranxianglei/billion-context) 安装包。已在目标 Profile 登记时直接使用，否则从 Desktop 已登记的本地包引用原生插件入口及压缩策略。只生成本次的 `--patch`，不复制整份桌面配置，不改现有的 `cordis.patch.yml`。目前支持 DSH `0.3.0-rc.2` 的标准 Profile 布局，缺包、禁用、版本或配置冲突时拒绝注入。要持续使用可在派发配置中设 `"withBili": true`。临时跳过派发器注入用 `--no-bili-overlay`，它不会停用 Profile 本身已有的插件。
+选择按以下顺序生效。
+
+1. 显式指定 `--with-bili` 请求使用 Bili，或 `--no-bili-overlay` 跳过派发器注入。跳过注入仍保留目标 Profile 已登记的插件。
+2. 省略开关时，沿用该会话上次成功派发的选择。开启和关闭都按真实会话 ID 保存在 `$DSH_HOME/dispatch-bili/choices/`，标题改名不影响选择。预检和失败的派发不会改写它。
+3. 没有记录时用配置里的 `withBili`，默认 `false`。新建、`--one-off`、遇锁临时新开以及升级前没有记录的会话都适用。派发器不会从桌面历史推断旧会话用过哪个插件。
+
+用 `--dry-run` 查看 `withBili`、选择来源 `biliSource`（`flag`、`session` 或 `config`）及 `biliChange`（是否将改变已保存的选择）。同时检查 `billionContext` 中的目标 Profile。`listed` 表示已登记并找到包，`desktop-overlay` 表示本次计划引用桌面插件。
+
+请只使用可信的插件安装包。目标 Profile 已登记时直接使用，否则通过当次的 `--patch` 引用 Desktop 已登记的原生插件入口及压缩策略。派发器不复制整份桌面配置，也不改现有的 `cordis.patch.yml`。目前支持 DSH `0.3.0-rc.2` 的标准 Profile 布局，缺包、禁用、版本或配置冲突时停止，避免静默改变压缩方式。
 
 插件可能启动本地代理、写入会话缓存并检查更新。临时接入时默认指定 `~/.dsh/dispatch-bili/<profile>/sessions` 作为插件存储目录，尊重已有 `BILI_SESSIONS_DIR`。接入会调整 DSH 原生压缩策略。请先用独立的测试会话验证，勿将插件登记或补丁生成视为已完成折叠。
 
@@ -145,7 +160,7 @@ node ~/.claude/skills/dsh-native/open-desktop.mjs --create-shortcut
 | `agent` | `{"provider":"deepseek-official","model":"deepseek-flash","reasoningEffort":"max"}` | 写进每次运行的 `--patch`，**整体替换** headless profile 里 `agent-default-model` 的配置；思考强度可选 `off / low / high / max`。设为 `null` 时 headless 沿用 Profile，sdk-preset 需显式指定 provider 和 model |
 | `reuseSavedCredentials` | `false` | 见上一节 |
 | `maxToolLines` | `40` | 汇总里列出的工具调用条数 |
-| `withBili` | `false` | 为每次派发启用与 `--with-bili` 相同的插件检查和补丁。 |
+| `withBili` | `false` | 没有显式开关和会话记录时使用的默认值。设为 `true` 可让新会话默认请求 Bili。 |
 | `runtime` | `auto` | 桌面优先，也可指定 `desktop` 或 `npm` |
 | `contextWarnTokens` | `0` | 正数开启提醒，不换会话。原配置保留 |
 | `attachToWorkspaces` | `true` | 把派发的会话记进待登记队列，供 `open-desktop.mjs` 挂到 Desktop 的工作区 |
@@ -153,7 +168,7 @@ node ~/.claude/skills/dsh-native/open-desktop.mjs --create-shortcut
 | `desktop` | 见下文 | `path`（Desktop 程序位置）、`processName`（用来判断它是否在运行；macOS 上默认留空，按 .app 包路径判断）、`webPort`（`dsh web` 的端口，默认 3080）。值为 `null` 时用平台默认 |
 | `pricing` | 见样例 | 单价（人民币/百万 tokens，分 `peak` / `offPeak`，各含 `cacheHit` / `cacheMiss` / `output`）、`timeZone`、`peakDays`、`peakHours`、`holidays`、`checked`（核对日期） |
 
-默认单价按 2026-10-24 的[官方价格页](https://api-docs.deepseek.com/zh-cn/quick_start/pricing)：闲时 命中 0.02、未命中 1、输出 4；高峰（北京时间工作日 9–12 点、14–18 点）翻倍。价格变了只改配置文件。
+2026-12-15 已按[官方价格页](https://api-docs.deepseek.com/zh-cn/quick_start/pricing/) 核对 `deepseek-flash`（DeepSeek-V4.1-Flash-1214）。每百万 tokens 闲时输入缓存命中 0.02 元、未命中 1 元、输出 4 元。北京时间工作日 9–12 点、14–18 点为高峰，单价翻倍。已有配置里的价格和核对日期优先。
 
 ## 权限：workspace-write 还是 danger-full-access
 
@@ -166,14 +181,20 @@ node ~/.claude/skills/dsh-native/open-desktop.mjs --create-shortcut
 
 只读调研类任务可以用 `--mode read-only`。
 
-## 会话锁和 GUI（0.2.1 历史实测）
+## 遇到会话写入锁时
 
-下面记录旧版行为。新版锁释放情况需单独验证。显式按标题或 ID 接续失败后会停止，以下自动新开说明只适用于按项目自动接续。
+**如果 Windows Desktop 占着会话，请从系统托盘完全退出 Desktop，再按原会话 ID 重试。** 如果是 `dsh web` 或另一个任务在写入，等它释放锁。
 
-- 每个会话同一时间只能有一个写入方。**Desktop 或网页版只要点开过某个会话，就一直占着它的写入锁**：切到别的会话、关掉网页标签页都不释放，只有完全退出 Desktop（包括托盘图标）或停掉 `dsh web` 服务才释放。这时派发会自动新开会话（任务照样完成，只是这次没有接续）。
-- macOS 实测：只是点开会话不一定马上占锁，在会话里发过消息后就一直占着（持有者是 Desktop 内置的 dsh 后端进程），⌘Q 后释放。锁用的是 `flock(2)`，dsh 自带 darwin-arm64 的原生插件，不用另外装。
-- **Desktop 不会实时刷新**别的进程写进同一会话的内容，要退出重开才看得到；网页版刷新页面就能看到。
-- 建议：让 Claude 连续派发时，不要在 GUI 里点开那个项目的当前会话；想看过程，等一批任务做完再打开，看完后退出，下次派发前再接续。
+Claude Code 在 Windows 上用 Desktop `0.3.0-rc.2` 和提交 `2bd1991` 实测，打开会话就占锁，无需发消息。切换会话后观察约 30 秒，锁仍在。关窗到托盘也没有释放。完全退出后，实测 2 秒内释放。
+
+| 接续方式 | 遇锁时的行为 |
+| --- | --- |
+| 按标题或 ID 指定会话 | `headless` 和 `sdk-preset` 都停止。没有调用模型、新开会话或追加 DSH 对话记录。释放后两条路径均能接回原会话。 |
+| 按工作目录自动接续 | 仅在原任务尚未开始时临时新开一次。项目当前会话和原会话的 Bili 选择保持不变。 |
+
+派发脚本会在 `~/.dsh/dispatch-logs/` 中保留本地任务和诊断信息，包括撞锁失败的尝试。需要原对话历史的任务请指定标题或 ID。
+
+旧版 `0.2.1-rc.3` 在 macOS 上用 ⌘Q 退出后会释放锁，Desktop 需要重开才能看到外部写入。新版 macOS 行为和 Desktop 实时刷新仍待验证。
 
 ## 在 Desktop 里按项目显示派发的会话
 
@@ -218,8 +239,9 @@ Desktop 的位置默认是：Windows `%LOCALAPPDATA%\Programs\DeepSeek Harness\D
 
 ## 已测试的版本
 
-- Windows，Desktop 内置 dsh 0.3.0-rc.2，系统 Node 24.15。使用临时目录和本机模拟模型验证普通会话、带标准预设会话、中文标题、ID、历史内容、技能发现和 max 请求参数。测试使用模拟回复，不产生模型调用费用。
-- 可选的 `--with-bili` 测试会运行已安装插件的临时副本。用 billion-context 0.1.219 在两种 Profile 里检查工具注册，在 headless 中由模拟模型调用 `compress`，断言后续请求保留摘要和近期消息，旧原文消失。未测真实模型何时主动折叠或能节省多少费用。
+- Windows，Desktop 内置 dsh 0.3.0-rc.2，系统 Node 24.15。使用临时目录和本机模拟模型验证普通会话、带标准预设会话、中文标题、ID、历史内容、技能发现和 max 请求参数。两个 Profile 都通过了跨进程写入锁测试，第二个进程提示锁冲突且没有发出额外的模型请求。
+- 可选的 `--with-bili` 测试运行已安装的 billion-context 0.1.219 临时副本，在两个 Profile 检查工具注册。headless 只在第一次派发显式开启 Bili，后续按 ID 和中文标题接续。模拟模型调用 `compress` 后，新进程的请求仍保留摘要和近期消息，旧原文消失。
+- 2026-12-15，Claude Code 在 Windows 上用 `2bd1991` 和 Desktop `0.3.0-rc.2` 验证了真实模型的 headless 新开、接续及启用 Bili。带预设的 `sdk-preset` 仅使用模拟模型测试。真实长任务何时主动折叠、能节省多少费用尚未验证。
 
 较早版本的实测记录如下。
 

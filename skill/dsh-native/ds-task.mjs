@@ -18,7 +18,8 @@ import { fileURLToPath } from 'node:url';
 import { dshHome, sessionUsage } from './session-usage.mjs';
 import { resolveRuntime } from './runtime.mjs';
 import { listDesktopSessions, resolveDesktopSession } from './desktop-sessions.mjs';
-import { buildBiliOverlay } from './bili.mjs';
+import { buildBiliOverlay, resolveBiliChoice, saveBiliChoice } from './bili.mjs';
+import { isSessionLocked, isSessionMissing, lockHint } from './session-lock.mjs';
 import { runPreset } from './sdk-session.mjs';
 import { queueAttach } from './attach-workspaces.mjs';
 export { findDshBin, findDshNode, nodeSupportsDsh, stableNodePath } from './runtime.mjs';
@@ -45,7 +46,7 @@ export const DEFAULT_CONFIG = {
     currency: 'CNY',
     unit: 'per 1M tokens',
     source: 'https://api-docs.deepseek.com/zh-cn/quick_start/pricing',
-    checked: '2026-10-24',
+    checked: '2026-12-15',
     timeZone: 'Asia/Shanghai',
     peak: { cacheHit: 0.04, cacheMiss: 2, output: 8 },
     offPeak: { cacheHit: 0.02, cacheMiss: 1, output: 4 },
@@ -108,8 +109,9 @@ const HELP = `Usage: node ds-task.mjs [--workdir <dir>] (--task <text> | --task-
 
   --workdir <dir>        project directory (inferred for an indexed session)
   --runtime <name>       auto (Desktop first), desktop, npm
-  --with-bili            request the Desktop billion-context plugin for this invocation
-  --no-bili-overlay      skip dispatcher's Bili overlay (does not disable an installed bundle)
+  --with-bili            request Bili and remember it for this session after success
+  --no-bili-overlay      remember to skip injection (keeps an installed bundle active)
+                         omit both to reuse the session choice, then the withBili default
   --session-title <text> resume by exact Desktop title. Use an ID for ambiguous titles.
   --list-sessions        show local titles, IDs, presets and paths without dispatching
   --dry-run              inspect runtime, session and plugin declarations without dispatching
@@ -348,19 +350,28 @@ async function main() {
   const saved = pinned && !opts.mode && !/^0\.[012]\./.test(runtime.version ?? '');
   const effectiveMode = saved ? (selected?.sandbox ?? 'saved') : mode;
   if (opts['with-bili'] && opts['no-bili-overlay']) return usage('choose --with-bili or --no-bili-overlay');
-  const withBili = !opts['no-bili-overlay'] && (opts['with-bili'] || cfg.withBili === true);
-  const overlay = withBili ? buildBiliOverlay({ home: dshHome(), profile, runtime }) : '';
-  if (overlay && !process.env.BILI_SESSIONS_DIR) {
-    runtime.env.BILI_SESSIONS_DIR = path.join(dshHome(), 'dispatch-bili', profile, 'sessions');
+  const biliFlag = opts['no-bili-overlay'] ? false : opts['with-bili'];
+  const home = dshHome();
+  function planBili(id) {
+    const choice = resolveBiliChoice(home, id, biliFlag, cfg.withBili);
+    let overlay = '';
+    if (choice.withBili) {
+      try { overlay = buildBiliOverlay({ home, profile, runtime }); }
+      catch (err) {
+        throw new Error(err.message + '. To skip injection for this session, use --no-bili-overlay.');
+      }
+    }
+    const plugin = overlay ? 'desktop-overlay' : biliStatus(profile);
+    return { choice, overlay, plugin };
   }
-  const plugin = overlay ? 'desktop-overlay' : biliStatus(profile);
+  let bili = planBili(target);
   if (opts['dry-run']) {
     console.log(JSON.stringify({
       runtime: runtime.kind, version: runtime.version ?? null, command: runtime.command, profile, workDir,
       sessionId: target ?? null, agentPreset: selected?.agentPreset ?? null, permissionMode: effectiveMode,
       agent: cfg.agent && { provider: cfg.agent.provider, model: cfg.agent.model, reasoningEffort: cfg.agent.reasoningEffort },
       reuseSavedCredentials: cfg.reuseSavedCredentials, contextWarnTokens: cfg.contextWarnTokens,
-      maxToolLines, billionContext: { desktop: biliStatus('desktop'), [profile]: plugin },
+      maxToolLines, ...bili.choice, billionContext: { desktop: biliStatus('desktop'), [profile]: bili.plugin },
     }, null, 2));
     return 0;
   }
@@ -386,27 +397,38 @@ async function main() {
     ? ['credentials', 'authorization', 'deepseek-account'].map(id => '- id: ' + id + '\n  disabled: true\n').join('') : '';
   // Restoring a chat must not start unrelated due reminders.
   const schedule = profile === 'sdk-preset' ? '- id: schedule\n  disabled: true\n' : '';
-  const patch = (buildPatch(cfg) ?? '') + auth + schedule + overlay;
-  const patchFile = patch ? path.join(logDir, 'patch.yml') : null;
-  if (patch) fs.writeFileSync(patchFile, patch);
+  const basePatch = (buildPatch(cfg) ?? '') + auth + schedule;
 
   const started = new Date();
   let before = target ? sessionUsage(target) : null;
   const runner = profile === 'sdk-preset' ? runPreset : runDsh;
-  const run = (sid) => runner({
-    runtime, sid, workDir, text, mode, explicitMode: pinned ? opts.mode : mode,
-    patchFile, eventsPath, stderrPath, agent: cfg.agent,
-  });
+  const run = (sid) => {
+    const patch = basePatch + bili.overlay;
+    const patchFile = patch ? path.join(logDir, 'patch.yml') : null;
+    if (patch) fs.writeFileSync(patchFile, patch);
+    const env = { ...runtime.env };
+    if (bili.overlay && !process.env.BILI_SESSIONS_DIR) {
+      env.BILI_SESSIONS_DIR = path.join(home, 'dispatch-bili', profile, 'sessions');
+    }
+    return runner({
+      runtime: { ...runtime, env }, sid, workDir, text, mode, explicitMode: pinned ? opts.mode : mode,
+      patchFile, eventsPath, stderrPath, agent: cfg.agent,
+    });
+  };
   let result = await run(target);
   let note = '';
 
   // Pinned sessions never fall back. A task that depends on the history must stay on that ID.
-  const why = last(result.events.filter((e) => e.type === 'error'))?.message || tailLines(stderrPath, 10).join(' ');
-  const locked = /already owned by an active write handle/i.test(why);
-  const gone = /(?:session.{0,160}(?:does not exist|not found)|unknown session|no (?:stored|persisted) session)/i.test(why);
-  if (!pinned && target && result.exit !== 0 && !turnStarted(result.events) && (locked || gone)) {
+  const message = last(result.events.filter((e) => e.type === 'error'))?.message;
+  const stderr = result.exit !== 0 ? tailLines(stderrPath, 10) : [];
+  const why = message || stderr.join(' ');
+  const locked = [message, ...stderr].some(line => isSessionLocked(line, target));
+  const gone = message ? isSessionMissing(message, target) : stderr.some(line => isSessionMissing(line, target));
+  const fallback = !pinned && target && result.exit !== 0 && !turnStarted(result.events) && (locked || gone);
+  if (fallback) {
     fs.renameSync(eventsPath, path.join(logDir, 'events-attempt1.jsonl'));
     fs.renameSync(stderrPath, path.join(logDir, 'stderr-attempt1.log'));
+    if (basePatch || bili.overlay) fs.renameSync(path.join(logDir, 'patch.yml'), path.join(logDir, 'patch-attempt1.yml'));
     if (gone && !locked) {
       note = M.gone(target);
     } else {
@@ -415,6 +437,8 @@ async function main() {
     }
     how = M.howFallback;
     before = null;
+    // A fallback is a different conversation. Only a flag or default applies.
+    bili = planBili(null);
     result = await run(null);
   }
   const { events } = result;
@@ -442,12 +466,30 @@ async function main() {
   }
 
   const sid = sessionEv?.sessionId || null;
-  if (pinned && exit === 0 && (sid !== target || !turnStarted(events) || (final?.sessionId && final.sessionId !== target))) {
+  const didStart = turnStarted(events);
+  const confirmed = sid && didStart && (!final?.sessionId || final.sessionId === sid)
+    && (fallback ? sid !== target : !target || sid === target);
+  if (pinned && exit === 0 && !confirmed) {
     reason = 'DSH did not confirm the requested session ID';
     exit = 1;
   }
-  if (sid && updateCurrent && turnStarted(events)) saveCurrent(workDir, sid);
-  if (sid && !pinned && cfg.attachToWorkspaces && turnStarted(events)) queueAttach(sid, workDir);
+  let choiceWarning;
+  const outcomes = [turnEnd?.reason, final?.reason].filter(Boolean);
+  const completed = outcomes.length > 0 && outcomes.every(outcome => (outcome.kind ?? outcome) === 'completed');
+  if (exit === 0 && didStart && (!final && !turnEnd || outcomes.length && !completed)) {
+    reason = 'DSH did not confirm turn completion';
+    exit = 1;
+  }
+  if (exit === 0 && confirmed && completed && !errorEv && bili.choice.biliSource !== 'session') {
+    try { saveBiliChoice(home, sid, bili.choice.withBili); }
+    catch (err) {
+      // The task already ran. A metadata write failure must not invite a retry.
+      choiceWarning = cfg.lang === 'en' ? 'Task completed. Could not save the Bili choice. ' + err.message
+        : '任务已完成，但未能保存 Bili 选择。' + err.message;
+    }
+  }
+  if (confirmed && updateCurrent) saveCurrent(workDir, sid);
+  if (confirmed && !pinned && cfg.attachToWorkspaces) queueAttach(sid, workDir);
 
   // this run's usage = session totals after - session totals before
   let usageLine = '';
@@ -467,18 +509,23 @@ async function main() {
   }
 
   const lines = [M.title, M.status(exit === 0 ? M.done : M.failed, exit, elapsed, reason)];
-  lines.push(`DSH: ${runtime.kind} ${runtime.version || '?'} / ${profile} · billion-context: ${plugin}`);
+  lines.push(`DSH: ${runtime.kind} ${runtime.version || '?'} / ${profile} · billion-context: ${bili.plugin}`);
+  if (choiceWarning) lines.push(M.note(choiceWarning));
+  if (bili.choice.biliChange && didStart) lines.push(M.note(cfg.lang === 'en'
+    ? 'Changing Bili mid-session may lower the prompt cache hit rate. Keep the same setting on later turns.'
+    : '中途切换 Bili 可能降低缓存命中率。建议后续保持同一设置。'));
   if (sid) lines.push(M.session(sid, how));
   if (pinned && exit !== 0) lines.push(M.note(cfg.lang === 'en'
     ? 'Pinned ' + target + ' failed. No replacement session was started.'
     : '指定会话 ' + target + ' 执行失败，未切换到新会话。'));
+  if (pinned && exit !== 0 && locked && !didStart) lines.push(M.note(lockHint(cfg.lang)));
   if (note) lines.push(M.note(note));
   if (usageLine) lines.push(usageLine);
   if (costLine) lines.push(costLine);
   if (after?.found && cfg.contextWarnTokens > 0 && after.lastPromptTokens > cfg.contextWarnTokens) {
     lines.push(M.bigContext(after.lastPromptTokens, cfg.contextWarnTokens));
   }
-  lines.push(M.dir(workDir, how === M.howFallback ? mode : effectiveMode), M.logs(logDir), M.tools(toolCalls.length));
+  lines.push(M.dir(workDir, effectiveMode), M.logs(logDir), M.tools(toolCalls.length));
   for (const c of toolCalls.slice(0, maxToolLines)) {
     const { type, ...rest } = c;
     let s = JSON.stringify(rest);

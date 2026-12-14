@@ -71,7 +71,7 @@ Without an ID or title, `--workdir` selects the current session recorded in `~/.
 
 Only an implicit resume can fall back to a new session after a recognized lock or missing-session error before the turn starts. A lock leaves the current pointer unchanged. A missing session lets the new one become current. If the history matters, pin the ID or title.
 
-**Neither 40 tool calls nor 200,000 tokens causes a session switch.** The first value controls the number of tool calls displayed. A positive context threshold produces an informational message. The default is now zero. DSH and the model still enforce their own context limits.
+The dispatcher keeps the same session when it reaches 40 tool calls or 200,000 tokens. The first value controls the number of tool calls displayed. A positive context threshold produces an informational message. The default is now zero. DSH and the model still enforce their own context limits.
 
 ## Choose a runtime
 
@@ -100,17 +100,31 @@ node skill/dsh-native/ds-task.mjs --runtime npm --workdir ./my-project --dry-run
 
 DSH can advertise user skills from `$DSH_HOME/skills/<name>/SKILL.md` to both `headless` and `sdk-preset`. The skill installed into Claude Code or Codex handles dispatch. The DSH agent discovers its own skills separately.
 
-DSH registers plugins by profile. Installing [Bili Context](https://github.com/ranxianglei/billion-context) in `desktop` alone leaves `headless` and `sdk-preset` unchanged. To request the native plugin for a single dispatch, first use `--dry-run` to check the selected profile.
+DSH registers plugins by profile. Installing [Bili Context](https://github.com/ranxianglei/billion-context) in `desktop` alone leaves `headless` and `sdk-preset` unchanged. Use `--with-bili` to request Bili for a conversation. After the first successful dispatch you can omit the flag.
 
 ```bash
-node skill/dsh-native/ds-task.mjs --runtime desktop --with-bili --workdir ./my-project --dry-run
-node skill/dsh-native/ds-task.mjs --runtime desktop --with-bili --workdir ./my-project --task "Summarize the remaining work"
+# Preview the choice, then save it with a successful dispatch.
+node skill/dsh-native/ds-task.mjs --runtime desktop --with-bili --workdir ./my-project --new-session --dry-run
+node skill/dsh-native/ds-task.mjs --runtime desktop --with-bili --workdir ./my-project --new-session --task "Review the proposed changes"
+
+# Check the inherited choice. Use the actual ID from the previous summary.
+node skill/dsh-native/ds-task.mjs --session-id session-EXAMPLE --dry-run
+node skill/dsh-native/ds-task.mjs --session-id session-EXAMPLE --task "Summarize the remaining work"
 ```
 
-- `--with-bili` currently requires **DSH 0.3.0-rc.2** with a compatible enabled npm installation of `billion-context`. It supports the standard `headless` and `sdk-preset` bundle lists. Unsupported versions, conflicting compaction settings, disabled plugins and incompatible layouts can stop the run before dispatch.
-- When the selected profile already has a compatible Bili bundle, the dispatcher uses it directly. Otherwise it references Desktop's installed native plugin and compaction gate in a per-run patch. This leaves existing `cordis.patch.yml` files in place. It does not copy arbitrary Desktop plugins or folding preferences into the target profile.
-- With the Desktop overlay, the default plugin session directory is `$DSH_HOME/dispatch-bili/<profile>/sessions` unless `BILI_SESSIONS_DIR` is set. Include `--with-bili` on each invocation or set `"withBili": true` in the dispatch config. Use `--no-bili-overlay` to skip injection for one task. Skipping injection leaves normal profile plugin behavior in place.
-- `listed` describes a profile registration and `desktop-overlay` describes a prepared patch. Neither proves that Bili compressed a particular request. A dry run checks configuration without starting the plugin or sending model traffic.
+**How the dispatcher chooses.** An explicit `--with-bili` or `--no-bili-overlay` takes priority, followed by the session's saved choice, then `withBili` in the dispatch config (default `false`). Both `true` and `false` are saved under `$DSH_HOME/dispatch-bili/choices/` by the actual DSH session ID. Resuming by title, ID or project directory uses the same choice, even after a rename.
+
+New sessions, `--one-off` runs and temporary sessions created after a lock use the explicit flag or the config default. The same rule applies to older sessions without a saved choice. The dispatcher makes no assumptions about how Desktop handled earlier turns.
+
+**Check before switching.** The `--dry-run` JSON shows the effective choice in `withBili` and its source in `biliSource` (`flag`, `session` or `config`). The boolean `biliChange` is true only when the choice differs from an existing saved value. A preview sends no model request and starts no plugin. Previews and failed dispatches leave saved choices unchanged.
+
+In one live test, enabling Bili mid-conversation increased context by about 5,700 tokens and the cache hit rate fell from 98% to 51% for one turn. Results vary. Avoid frequent switches when cache reuse matters.
+
+**What gets loaded.** The overlay supports **DSH 0.3.0-rc.2** with standard `headless` and `sdk-preset` bundle lists. Use a trusted, enabled `billion-context` installation. Conflicting settings, disabled plugins and unsupported layouts can stop the run before dispatch.
+
+- `listed` indicates a registered bundle. A compatible bundle in the target profile loads normally. `--no-bili-overlay` leaves registered plugins enabled.
+- `desktop-overlay` indicates a per-run patch referencing Desktop's installed native plugin and compaction gate. The dispatcher leaves `cordis.patch.yml` unchanged and keeps other Desktop plugins and preferences separate.
+- The overlay stores plugin session data in `$DSH_HOME/dispatch-bili/<profile>/sessions` unless `BILI_SESSIONS_DIR` is set. Check the plugin diagnostics to verify compression for a particular request.
 
 ## Credentials
 
@@ -129,7 +143,7 @@ The dispatcher reads `$DSH_HOME/dispatch-config.json` with `DSH_HOME` defaulting
 | Field | Default | Meaning |
 | --- | --- | --- |
 | `lang` | `zh` | Summary language, `zh` or `en` |
-| `withBili` | `false` | Request Bili for each dispatch, subject to the same checks as `--with-bili`. |
+| `withBili` | `false` | Default Bili overlay preference for sessions without a saved choice or explicit flag |
 | `runtime` | `auto` | Runtime selection as described above |
 | `permissionMode` | `workspace-write` | Default for project dispatches. Review the saved mode for pinned conversations. |
 | `agent` | `{"provider":"deepseek-official","model":"deepseek-flash","reasoningEffort":"max"}` | A supplied object replaces the default. `null` leaves the headless model alone. The SDK path needs a provider and model. |
@@ -147,11 +161,15 @@ Use `read-only` for inspection, `workspace-write` for edits inside the work dire
 
 A dispatch writes the task, events, response, stderr and any generated patch to `~/.dsh/dispatch-logs/<timestamp>/`. These files may contain private project data. Headless logs the DSH JSON stream. The SDK path records corresponding session, status, tool, error and final events.
 
-Usage comes from the difference between the session log totals before and after the task. The estimate uses the configured rates at the task's start time. It may miss auxiliary requests such as title generation, include another writer's usage, or differ from the bill when a task crosses a rate boundary. The sample rates were last checked on 2026-10-24. Update them against [DeepSeek's pricing page](https://api-docs.deepseek.com/zh-cn/quick_start/pricing) for your account. Add holidays manually. Make-up workdays follow the configured weekday schedule.
+Usage comes from the difference between the session log totals before and after the task. The estimate uses the configured rates at the task's start time. It may miss auxiliary requests such as title generation, include another writer's usage, or differ from the bill when a task crosses a rate boundary. The sample rates were unchanged when checked against [DeepSeek's pricing page](https://api-docs.deepseek.com/zh-cn/quick_start/pricing) on 2026-12-15. Adjust them for your account and add holidays manually. Make-up workdays follow the configured weekday schedule.
 
 ## Desktop session locks and workspace grouping
 
-DSH allows a single writer per session. If a pinned session is busy, finish the other task or fully quit the application holding it, then retry the same ID. On Windows check the tray. On macOS use ⌘Q. The earlier 0.2.1-rc.3 Desktop could hold write locks after switching sessions and needed a restart to show external writes. The offline 0.3 test does not establish how long a live GUI holds a lock.
+DSH allows one writer per session. **On Windows, quit Desktop from the system tray** before resuming an open conversation by title or ID. If another task owns the lock, wait for it to finish. On macOS use ⌘Q to quit Desktop.
+
+In a Windows test with Claude Code on 2026-12-15 (commit `2bd1991`, Desktop 0.3.0-rc.2), opening a conversation acquired the lock before anyone sent a message. The lock remained after switching away for about 30 seconds and after closing the window to the tray. Quitting from the tray released it within two seconds.
+
+While the lock was held, pinned dispatches through `headless` and `sdk-preset` stopped without calling the model, creating a session or appending to the DSH session log. The dispatcher still wrote the local task and diagnostics. An ordinary project resume used a temporary session and kept the original pointer. Once the lock cleared, both profiles could resume the original conversation.
 
 A dispatched conversation can appear as ungrouped in Desktop. To put queued sessions under their matching workspace, fully quit Desktop and stop `dsh web` before running the launcher.
 
@@ -174,9 +192,11 @@ node --test
 node scripts/smoke-desktop.mjs
 ```
 
-**Windows, DSH Desktop 0.3.0-rc.2.** The smoke test runs the actual bundled CLI in a temporary home against a local mock model on `127.0.0.1`. It creates a `standard` session via the SDK, resumes by ID, then creates a separate headless conversation and resumes it by ID and by generated title. It checks the history and reply on the wire, the synthetic DSH skill in both profiles and `deepseek-flash` with `max` effort. It does not exercise a live provider account or a GUI-held conversation.
+**Windows, DSH Desktop 0.3.0-rc.2.** Live model tests covered creating and resuming headless sessions and using Bili. The `sdk-preset` tests used a mock model. Testing is still pending for macOS, compression during long live tasks and Desktop refresh after external writes.
 
-Run `node scripts/smoke-desktop.mjs --with-bili` to also run a temporary copy of your trusted Desktop plugin. With billion-context 0.1.219, this checks for compression tools in both profiles and sends a scripted `compress` call through headless. Later requests must retain the summary and recent messages without the original text. Real model decisions and savings are unmeasured.
+The offline smoke test runs the bundled CLI in a temporary home against a mock model on `127.0.0.1`. It creates a `standard` session via the SDK, resumes by ID, then creates a separate headless conversation and resumes it by ID and by generated title. For each profile, a second process attempts to resume a locked conversation. The test checks that it reports the lock and sends no extra prompt. It also checks the history and reply on the wire, a synthetic DSH skill in both profiles and `deepseek-flash` with `max` effort.
+
+Run `node scripts/smoke-desktop.mjs --with-bili` to include a temporary copy of your trusted Desktop plugin. With `billion-context` 0.1.219, the test checks for compression tools in both profiles. It enables the overlay explicitly on the first headless dispatch, then checks that later processes inherit the choice by ID and title. A scripted `compress` call replaces older text with a summary. Subsequent requests must retain the summary and recent messages while omitting the original text.
 
 **Historical tests, DSH 0.2.1-rc.3.** Earlier Windows 10 and macOS 26.5 runs covered npm dispatch, session continuation, lock fallback and Desktop grouping. These results predate the Desktop runtime selector, SDK preset support and Bili overlay. Treat DSH profile IDs and log formats as version-dependent.
 

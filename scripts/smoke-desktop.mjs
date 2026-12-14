@@ -64,6 +64,8 @@ function requestCompression(body, send) {
 }
 
 const requests = [];
+const headlessReady = Promise.withResolvers();
+const releaseHeadless = Promise.withResolvers();
 const server = http.createServer(async (req, res) => {
   if (req.method !== 'POST' || !req.url.endsWith('/v1/messages')) return res.writeHead(404).end();
   const chunks = [];
@@ -72,6 +74,11 @@ const server = http.createServer(async (req, res) => {
   // Title generation runs independently and receives an auxiliary SSE response.
   const task = body.tools?.length && /(PRESET|HEADLESS)_/.test(JSON.stringify(body.messages));
   const number = task ? requests.push(body) : 0;
+  // Keep the real headless writer open while a second dispatcher tries the same ID.
+  if (number === 4) {
+    headlessReady.resolve();
+    await releaseHeadless.promise;
+  }
   const message = {
     id: 'msg_' + number, type: 'message', role: 'assistant', model: body.model,
     content: [], usage: { input_tokens: 12, output_tokens: 0 },
@@ -110,6 +117,21 @@ const workDir = path.join(home, '测试 project');
 const stderrPath = path.join(home, 'sdk.log');
 const sessionId = 'session-' + randomUUID();
 
+async function expectLock(id, profile) {
+  const count = requests.length;
+  const args = [dispatch, '--runtime', 'desktop', '--workdir', workDir, '--session-id', id,
+    '--no-bili-overlay', '--task', 'HEADLESS_MUST_NOT_RUN'];
+  await assert.rejects(promisify(execFile)(process.execPath, args, { cwd: workDir, windowsHide: true, timeout: 30000 }), e => {
+    assert.equal(e.code, 1, e.stderr);
+    assert.ok(e.stdout.includes(' / ' + profile), e.stdout);
+    assert.match(e.stdout, /会话写入锁被占用.*原会话 ID 重试/);
+    if (process.platform === 'win32') assert.match(e.stdout, /系统托盘完全退出/);
+    return true;
+  });
+  assert.equal(requests.length, count);
+  console.log('OK: ' + profile + ' reported the real write lock and sent no second prompt');
+}
+
 async function seed(runtime) {
   let result;
   const sdk = openSdk({
@@ -121,6 +143,7 @@ async function seed(runtime) {
     await sdk.call('session/prompt', { sessionId, contentBlocks: [{ type: 'text', text: 'PRESET_FIRST' }] });
     await sdk.call('session/wait', { sessionId });
     assert.equal(result?.kind, 'completed', JSON.stringify(result));
+    await expectLock(sessionId, 'sdk-preset');
   } finally {
     await sdk.close();
   }
@@ -131,7 +154,8 @@ async function seed(runtime) {
 
 async function run(task, id, byTitle = false) {
   const args = [dispatch, '--runtime', 'desktop', '--mode', 'read-only', '--task', task];
-  if (withBili) args.push('--with-bili');
+  // Set the choice only on the first dispatch into each conversation.
+  if (withBili && (!id || task === 'PRESET_SECOND')) args.push('--with-bili');
   if (byTitle) args.push('--session-title', title);
   else {
     args.push('--workdir', workDir);
@@ -173,7 +197,14 @@ try {
   const first = await run('HEADLESS_FIRST');
   const id = first.match(/session-[\w-]+/)?.[0];
   assert.ok(id && id !== sessionId, first);
-  await run('HEADLESS_SECOND', id);
+  const pending = run('HEADLESS_SECOND', id);
+  try {
+    await Promise.race([headlessReady.promise, pending]);
+    await expectLock(id, 'headless');
+  } finally {
+    releaseHeadless.resolve();
+    await pending;
+  }
   assert.equal(requests.length, 4);
   assert.match(JSON.stringify(requests[3].messages), /HEADLESS_FIRST.*MOCK_REPLY_3.*HEADLESS_SECOND/);
   assert.doesNotMatch(JSON.stringify(requests[3].messages), /PRESET_FIRST/);
@@ -197,7 +228,12 @@ try {
       assert.match(messages, /FOLD_SUMMARY/);
       assert.match(messages, /TAIL_UNCHANGED/);
     }
-    console.log('OK: Bili replaced the old text with a summary and kept it folded across CLI invocations');
+    console.log('OK: ID and title reused Bili without a flag and kept the summary across CLI invocations');
+    await run('PRESET_THIRD', sessionId);
+    assert.equal(requests.length, 9);
+    assert.match(JSON.stringify(requests[8].messages), /PRESET_SECOND.*MOCK_REPLY_2.*PRESET_THIRD/);
+    assert.ok(requests[8].tools.some(t => t.name === 'compress'));
+    console.log('OK: the preset also reused Bili on its next dispatch without a flag');
   }
   for (const body of requests) {
     assert.equal(body.model, agent.model);
