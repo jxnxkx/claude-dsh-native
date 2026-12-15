@@ -15,10 +15,14 @@ import crypto from 'node:crypto';
 import { spawn } from 'node:child_process';
 import { parseArgs } from 'node:util';
 import { fileURLToPath } from 'node:url';
-import { dshHome, sessionUsage } from './session-usage.mjs';
+import { dshHome, sessionHistory } from './session-usage.mjs';
+import { estimateCost } from './pricing.mjs';
+import { startBiliObservation } from './bili-diagnostics.mjs';
+import { appendRecord, dispatchRecord, formatStats, sessionStats } from './session-stats.mjs';
+export { estimateCost, isPeak, zonedParts } from './pricing.mjs';
 import { resolveRuntime } from './runtime.mjs';
 import { listDesktopSessions, resolveDesktopSession, PERMISSION_MODES } from './desktop-sessions.mjs';
-import { buildBiliOverlay, resolveBiliChoice, saveBiliChoice } from './bili.mjs';
+import { biliConfig, buildBiliOverlay, resolveBiliChoice, saveBiliChoice } from './bili.mjs';
 import { isSessionLocked, isSessionMissing, lockHint } from './session-lock.mjs';
 import { runPreset } from './sdk-session.mjs';
 import { queueAttach } from './attach-workspaces.mjs';
@@ -30,6 +34,7 @@ export const DEFAULT_CONFIG = {
   lang: 'zh',
   runtime: 'auto',
   withBili: false,
+  biliConfigFile: null,
   permissionMode: 'workspace-write',
   // Written into a --patch overlay for each run; set to null to keep whatever the headless profile says.
   agent: { provider: 'deepseek-official', model: 'deepseek-flash', reasoningEffort: 'max' },
@@ -38,6 +43,8 @@ export const DEFAULT_CONFIG = {
   maxToolLines: 40,
   // Informational only. Neither tokens nor tool counts select a new session.
   contextWarnTokens: 0,
+  biliNudgeWarnTurns: 2,
+  cacheDropWarnPoints: 20,
   // Queue dispatched sessions for open-desktop.mjs, which files them under Desktop's workspaces.
   attachToWorkspaces: true,
   // Node used to run dsh; null = this node if new enough, else a newer one from PATH or common locations.
@@ -105,6 +112,7 @@ const MESSAGES = {
 
 const HELP = `Usage: node ds-task.mjs [--workdir <dir>] (--task <text> | --task-file <file>) [options]
        node ds-task.mjs --list-sessions [--workdir <dir>]
+       node ds-task.mjs --session-stats (--session-id <id> | --session-title <title> | --workdir <dir>)
        node ds-task.mjs --dry-run [options]
 
   --workdir <dir>        project directory (inferred for an indexed session)
@@ -114,6 +122,7 @@ const HELP = `Usage: node ds-task.mjs [--workdir <dir>] (--task <text> | --task-
                          omit both to reuse the session choice, then the withBili default
   --session-title <text> resume by exact Desktop title. Use an ID for ambiguous titles.
   --list-sessions        show local titles, IDs, presets and paths without dispatching
+  --session-stats        local usage and monitored fold receipts as JSON, without dispatching
   --dry-run              inspect runtime, session and plugin declarations without dispatching
   --task <text>          task text
   --task-file <file>     task brief file (UTF-8)
@@ -145,6 +154,12 @@ export function loadConfig(file) {
   }
   const cfg = { ...DEFAULT_CONFIG, ...user };
   if (typeof cfg.withBili !== 'boolean') throw new Error('withBili must be true or false');
+  if (!Number.isSafeInteger(cfg.biliNudgeWarnTurns) || cfg.biliNudgeWarnTurns < 0) {
+    throw new Error('biliNudgeWarnTurns must be a non-negative integer');
+  }
+  if (!Number.isFinite(cfg.cacheDropWarnPoints) || cfg.cacheDropWarnPoints < 0 || cfg.cacheDropWarnPoints > 100) {
+    throw new Error('cacheDropWarnPoints must be between 0 and 100');
+  }
   cfg.pricing = { ...DEFAULT_CONFIG.pricing, ...(user.pricing || {}) };
   if (user.agent !== undefined) cfg.agent = user.agent;
   return cfg;
@@ -165,44 +180,6 @@ export function buildPatch(cfg) {
     for (const id of ['credentials', 'authorization', 'deepseek-account']) lines.push(`- id: ${id}`, '  disabled: false');
   }
   return lines.length ? lines.join('\n') + '\n' : null;
-}
-
-// ---------- pricing ----------
-
-export function zonedParts(date, timeZone) {
-  const parts = Object.fromEntries(
-    new Intl.DateTimeFormat('en-US', {
-      timeZone, hourCycle: 'h23', weekday: 'long',
-      year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit',
-    }).formatToParts(date).map((p) => [p.type, p.value]),
-  );
-  return {
-    date: `${parts.year}-${parts.month}-${parts.day}`,
-    weekday: parts.weekday,
-    hm: `${parts.hour}:${parts.minute}`,
-    label: `${parts.month}-${parts.day} ${parts.hour}:${parts.minute}`,
-  };
-}
-
-export function isPeak(date, pricing) {
-  const t = zonedParts(date, pricing.timeZone || 'Asia/Shanghai');
-  if (!(pricing.peakDays || []).includes(t.weekday)) return false;
-  if ((pricing.holidays || []).includes(t.date)) return false;
-  return (pricing.peakHours || []).some((w) => {
-    const [from, to] = w.split('-');
-    return t.hm >= from && t.hm < to;
-  });
-}
-
-// hit = cache-hit input tokens, miss = cache-miss input tokens (incl. cache writes), out = output tokens.
-export function estimateCost({ hit, miss, out }, date, pricing) {
-  const peak = isPeak(date, pricing);
-  const p = peak ? pricing.peak : pricing.offPeak;
-  const hitCost = (hit * p.cacheHit) / 1e6;
-  const missCost = (miss * p.cacheMiss) / 1e6;
-  const outCost = (out * p.output) / 1e6;
-  const tz = pricing.timeZone || 'Asia/Shanghai';
-  return { peak, hitCost, missCost, outCost, total: hitCost + missCost + outCost, local: zonedParts(date, tz).label, timeZone: tz, checked: pricing.checked };
 }
 
 // A bundle declaration is a configuration fact, not proof that a request was compressed.
@@ -305,6 +282,7 @@ async function main() {
         'with-bili': { type: 'boolean' }, 'no-bili-overlay': { type: 'boolean' },
         runtime: { type: 'string' }, 'session-title': { type: 'string' },
         'dry-run': { type: 'boolean' }, 'list-sessions': { type: 'boolean' },
+        'session-stats': { type: 'boolean' },
         mode: { type: 'string' }, config: { type: 'string' }, 'max-tool-lines': { type: 'string' },
         help: { type: 'boolean', short: 'h' },
       },
@@ -320,6 +298,22 @@ async function main() {
   if (present('session-title') && !opts['session-title'].trim()) return usage('empty session title');
   if (present('workdir') && !opts.workdir.trim()) return usage('empty workdir');
   const pinned = present('session-id') || present('session-title');
+  if (opts['session-stats']) {
+    const allowed = ['session-stats', 'session-id', 'session-title', 'workdir', 'config'];
+    if (Object.keys(opts).some(k => !allowed.includes(k)) || (!pinned && !opts.workdir)) {
+      return usage('--session-stats requires a session selector or --workdir and accepts no dispatch options');
+    }
+    let id = opts['session-id'];
+    if (!pinned) id = readRegistry()[registryKey(fs.realpathSync.native(opts.workdir))]?.sessionId;
+    else if (!id || opts.workdir) {
+      id = resolveDesktopSession({ title: opts['session-title'], id, workDir: opts.workdir }).sessionId;
+    }
+    if (typeof id !== 'string' || !/^\w[\w-]*$/.test(id)) throw new Error('No current session for this directory.');
+    const stats = sessionStats(id, loadConfig(configPath(opts.config)));
+    if (!stats.usage.found && !stats.monitor.dispatches) throw new Error('No local history or dispatch stats for ' + id);
+    console.log(JSON.stringify(stats, null, 2));
+    return 0;
+  }
   if (opts['list-sessions']) {
     if (selectors.some(present) || present('task') || present('task-file') || opts['dry-run']) {
       return usage('--list-sessions accepts an optional --workdir, not a task or a session selector');
@@ -367,7 +361,7 @@ async function main() {
       }
     }
     const plugin = overlay ? 'desktop-overlay' : biliStatus(profile);
-    return { choice, overlay, plugin };
+    return { choice, overlay, plugin, settings: biliConfig(plugin, cfg.biliConfigFile) };
   }
   let bili = planBili(target);
   if (opts['dry-run']) {
@@ -376,7 +370,8 @@ async function main() {
       sessionId: target ?? null, agentPreset: selected?.agentPreset ?? null, permissionMode: effectiveMode, requiresExplicitMode,
       agent: cfg.agent && { provider: cfg.agent.provider, model: cfg.agent.model, reasoningEffort: cfg.agent.reasoningEffort },
       reuseSavedCredentials: cfg.reuseSavedCredentials, contextWarnTokens: cfg.contextWarnTokens,
-      maxToolLines, ...bili.choice, billionContext: { desktop: biliStatus('desktop'), [profile]: bili.plugin },
+      biliNudgeWarnTurns: cfg.biliNudgeWarnTurns, cacheDropWarnPoints: cfg.cacheDropWarnPoints,
+      maxToolLines, ...bili.choice, biliConfigSource: bili.settings.source, billionContext: { desktop: biliStatus('desktop'), [profile]: bili.plugin },
     }, null, 2));
     return 0;
   }
@@ -407,7 +402,8 @@ async function main() {
   const basePatch = (buildPatch(cfg) ?? '') + auth + schedule;
 
   const started = new Date();
-  let before = target ? sessionUsage(target) : null;
+  let before = target ? sessionHistory(target) : null;
+  let observation;
   const runner = profile === 'sdk-preset' ? runPreset : runDsh;
   const run = (sid) => {
     const patch = basePatch + bili.overlay;
@@ -417,6 +413,9 @@ async function main() {
     if (bili.overlay && !process.env.BILI_SESSIONS_DIR) {
       env.BILI_SESSIONS_DIR = path.join(home, 'dispatch-bili', profile, 'sessions');
     }
+    if (bili.settings.file) env.BILI_CONFIG_FILE = bili.settings.file;
+    observation = bili.settings.source !== 'inactive'
+      ? startBiliObservation({ ...process.env, ...env }) : null;
     return runner({
       runtime: { ...runtime, env }, sid, workDir, text, mode, explicitMode: pinned ? opts.mode : mode,
       patchFile, eventsPath, stderrPath, agent: cfg.agent,
@@ -498,23 +497,6 @@ async function main() {
   if (confirmed && updateCurrent) saveCurrent(workDir, sid);
   if (confirmed && !pinned && cfg.attachToWorkspaces) queueAttach(sid, workDir);
 
-  // this run's usage = session totals after - session totals before
-  let usageLine = '';
-  let costLine = '';
-  const after = sid ? sessionUsage(sid) : null;
-  if (after?.found) {
-    const b = before?.found ? before : { requests: 0, inputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0, outputTokens: 0 };
-    const req = after.requests - b.requests;
-    const miss = after.inputTokens - b.inputTokens + (after.cacheWriteTokens - b.cacheWriteTokens);
-    const hit = after.cacheReadTokens - b.cacheReadTokens;
-    const out = after.outputTokens - b.outputTokens;
-    const prompt = miss + hit;
-    const pct = prompt > 0 ? Math.round((100 * hit) / prompt) : 0;
-    usageLine = M.usage(req, prompt, hit, pct, out, after.lastPromptTokens);
-    const c = estimateCost({ hit, miss, out }, started, cfg.pricing);
-    costLine = M.cost({ ...c, zoneLabel: M.zone(c.timeZone) });
-  }
-
   const lines = [M.title, M.status(exit === 0 ? M.done : M.failed, exit, elapsed, reason)];
   lines.push(`DSH: ${runtime.kind} ${runtime.version || '?'} / ${profile} · billion-context: ${bili.plugin}`);
   if (choiceWarning) lines.push(M.note(choiceWarning));
@@ -527,10 +509,29 @@ async function main() {
     : '指定会话 ' + target + ' 执行失败，未切换到新会话。'));
   if (pinned && exit !== 0 && locked && !didStart) lines.push(M.note(lockHint(cfg.lang)));
   if (note) lines.push(M.note(note));
-  if (usageLine) lines.push(usageLine);
-  if (costLine) lines.push(costLine);
-  if (after?.found && cfg.contextWarnTokens > 0 && after.lastPromptTokens > cfg.contextWarnTokens) {
-    lines.push(M.bigContext(after.lastPromptTokens, cfg.contextWarnTokens));
+  // Accounting is best-effort. A completed task must never be retried because
+  // an optional local statistics file could not be read or written.
+  if (confirmed) {
+    try {
+      const after = sessionHistory(sid);
+      const record = dispatchRecord({ before, after, profile, plugin: bili.plugin, toolCalls, diagnostics: observation?.(sid) });
+      if (record.requests) {
+        const prompt = record.hit + record.miss;
+        const pct = prompt ? Math.round(100 * record.hit / prompt) : 0;
+        lines.push(M.usage(record.requests, prompt, record.hit, pct, record.out, record.lastPromptTokens));
+        const c = estimateCost(record, started, cfg.pricing);
+        lines.push(M.cost({ ...c, zoneLabel: M.zone(c.timeZone) }));
+      }
+      appendRecord(sid, record, home);
+      const stats = sessionStats(sid, cfg, home, after);
+      lines.push(...formatStats(stats, cfg.lang));
+      const ctx = stats.usage.lastPromptTokens;
+      if (cfg.contextWarnTokens > 0 && ctx > cfg.contextWarnTokens) lines.push(M.bigContext(ctx, cfg.contextWarnTokens));
+      fs.writeFileSync(path.join(logDir, 'session-stats.json'), JSON.stringify(stats, null, 2), { mode: 0o600 });
+    } catch {
+      lines.push(M.note(cfg.lang === 'en' ? 'Session statistics unavailable. This does not change the task result.'
+        : '会话统计未能完整保存或读取，任务结果不受影响。'));
+    }
   }
   lines.push(M.dir(workDir, effectiveMode), M.logs(logDir), M.tools(toolCalls.length));
   for (const c of toolCalls.slice(0, maxToolLines)) {

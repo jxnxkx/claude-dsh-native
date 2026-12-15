@@ -86,6 +86,23 @@ test('checks only the selected log and applies latest title and preset events fr
   assert.throws(() => resolveDesktopSession({ home, title: 'Old' }), /changed/);
 });
 
+test('resume rejects a torn or corrupt zstd frame instead of trusting superseded permissions', t => {
+  const { home, project, log, write } = fixture(t);
+  const id = 'session-torn';
+  write(id, project, 'Title', { sandboxMode: { val: 'danger-full-access' } });
+  log(id, {}, [{ type: 'sandbox/mode', data: { mode: 'read-only' } }], true);
+  const file = path.join(home, 'sessions', 'project', id, 'session.v4.jsonl.zstd');
+  const prefix = fs.readFileSync(file);
+  const latest = zstdCompressSync(JSON.stringify({ type: 'sandbox/mode', data: { mode: 'danger-full-access' } }) + '\n');
+  for (const tail of [latest.subarray(0, -1), Buffer.concat([Buffer.from('bad'), latest])]) {
+    fs.writeFileSync(file, Buffer.concat([prefix, tail]));
+    assert.throws(() => resolveDesktopSession({ home, id }), /Cannot resume safely/);
+    assert.throws(() => resolveDesktopSession({ home, title: 'Title' }), /Cannot resume safely/);
+  }
+  fs.writeFileSync(file, Buffer.concat([prefix, latest]));
+  assert.equal(resolveDesktopSession({ home, id }).sandbox, 'danger-full-access');
+});
+
 test('explicit ID recovers header metadata without a projection and rejects subagents', (t) => {
   const { home, project, other, log, write } = fixture(t);
   log('legacy', { agentPreset: 'standard' }, [], false, 'session.jsonl');

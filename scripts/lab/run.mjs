@@ -65,7 +65,8 @@ function diagnostics() {
   return {
     intervals: [...new Set(Array.from(delta.matchAll(/nudge .*?interval=(\d+)/g), m => Number(m[1])))],
     tier1: (delta.match(/nudge INJECT T1:/g) || []).length,
-    applied: (delta.match(/tool compress executed via plugin .*?outcome=applied/g) || []).length,
+    nudges: (delta.match(/nudge INJECT(?:-ESC)? T[123]:/g) || []).length,
+    applied: (delta.match(/tool compress executed via plugin .*?outcome=applied\)/g) || []).length,
     ranges: Array.from(delta.matchAll(/Compressed (m\d+–m\d+) → \d+ block/g), m => m[1]),
   };
 }
@@ -88,6 +89,11 @@ try {
   execute([fileURLToPath(new URL('../install.mjs', import.meta.url)), '--target', 'both']);
   const cfg = { agent, desktop, runtime: 'desktop', lang: 'en', permissionMode: 'read-only',
     attachToWorkspaces: false, reuseSavedCredentials: !!opt.saved };
+  if (arm === 'early') {
+    cfg.biliConfigFile = env.BILI_CONFIG_FILE;
+    delete env.BILI_CONFIG_FILE;
+    fs.writeFileSync(cfg.biliConfigFile, JSON.stringify({ compress: { nudgeGrowthTokens: 25000 } }));
+  }
   fs.writeFileSync(path.join(dsh, 'dispatch-config.json'), JSON.stringify(cfg));
   const profile = path.join(dsh, 'profiles', 'headless');
   fs.mkdirSync(profile, { recursive: true });
@@ -104,7 +110,6 @@ try {
     server.close();
     await once(server, 'close');
   }
-  if (arm === 'early') fs.writeFileSync(env.BILI_CONFIG_FILE, JSON.stringify({ compress: { nudgeGrowthTokens: 25000 } }));
   const tasks = workload(trial + '-' + arm, lines, followups);
   let sid, prev = sessionUsage(null);
   const logs = path.join(dsh, 'dispatch-logs');
@@ -117,7 +122,8 @@ try {
     if (sid) args.push('--session-id', sid);
     else args.push('--new-session', seeded ? '--with-bili' : '--no-bili-overlay');
     const info = JSON.parse(execute([...args, '--dry-run']));
-    if (info.version !== '0.3.0-rc.2' || info.runtime !== 'desktop' || info.profile !== 'headless' ||
+    if (info.biliConfigSource !== (seeded ? (arm === 'early' ? 'config' : 'environment') : 'inactive') ||
+        info.version !== '0.3.0-rc.2' || info.runtime !== 'desktop' || info.profile !== 'headless' ||
         info.sessionId !== (sid ?? null) || info.withBili !== seeded || info.biliSource !== (sid ? 'session' : 'flag') ||
         (seeded ? info.billionContext.headless !== 'desktop-overlay' : !['not-listed','profile-not-initialized'].includes(info.billionContext.headless))) {
       throw Error('Unexpected runtime, overlay or session choice at turn ' + turn);
@@ -143,10 +149,32 @@ try {
       miss: usage.inputTokens + usage.cacheWriteTokens - prev.inputTokens - prev.cacheWriteTokens, out: usage.outputTokens - prev.outputTokens,
       lastPromptTokens: usage.lastPromptTokens, elapsedMs, tools, diagnostics: diagnostics(),
       score: grade(fs.readFileSync(path.join(log, 'answer.md'), 'utf8'), task.answers) };
+    // Read with the other client's installed copy. Compare against independent
+    // counters from DSH events, the committed history and the private test log.
+    const peer = path.join(home, client === 'claude' ? '.agents' : '.claude', 'skills', 'dsh-native', 'ds-task.mjs');
+    const stats = JSON.parse(execute([peer, '--session-stats', '--session-id', sid]));
+    const { monitor, usage: u } = stats;
+    const latest = monitor.latest;
+    if (stats.sessionId !== sid || !u.complete || u.turns !== turn || u.requests !== usage.requests ||
+        u.hit !== usage.cacheReadTokens || u.miss !== usage.inputTokens + usage.cacheWriteTokens || u.out !== usage.outputTokens ||
+        monitor.dispatches !== turn || latest?.turn !== turn || latest.requests !== row.requests ||
+        latest.hit !== row.hit || latest.miss !== row.miss || latest.out !== row.out ||
+        latest.compressAttempts !== tools.filter(t => t === 'compress').length || latest.observed !== seeded ||
+        (seeded && (latest.applied !== row.diagnostics?.applied || latest.nudges !== row.diagnostics?.nudges ||
+          latest.nudgeIntervalTokens !== (arm === 'early' ? 25000 : 50000)))) {
+      throw Error('Session stats disagree with the isolated reference at turn ' + turn);
+    }
+    const total = summarize([...rows, row]);
+    if (u.hitPct !== total.hitPct || u.costCNY == null || u.costCNY < total.offPeakCNY - 1e-6 ||
+        u.costCNY > total.peakCNY + 1e-6 || u.lastPromptTokens !== usage.lastPromptTokens ||
+        monitor.compressAttempts !== total.compress || monitor.decompressAttempts !== total.decompress) {
+      throw Error('Session totals disagree with the reference at turn ' + turn);
+    }
+    row.stats = { checked: true, costCNY: u.costCNY, hitPct: u.hitPct, peakPromptTokens: u.peakPromptTokens,
+      nudgeIntervalTokens: latest.nudgeIntervalTokens, warnings: stats.warnings };
     record(row);
     rows.push(row);
     prev = usage;
-    const total = summarize(rows);
     if (total.requests > 28 + followups || total.peakCNY > 2 || usage.lastPromptTokens > 420000) throw Error('Trial budget guard reached');
   }
   record({ type: 'summary', arm, ...summarize(rows) });

@@ -16,6 +16,25 @@ const TEMPLATES = {
   'sdk-preset': [BASE, '@deepseek-ai/dsh-sdk-app', '@deepseek-ai/dsh-sdk-preset'],
 };
 
+// The plugin reads its own complete JSON file. Never merge, copy or write to
+// that file. An inherited override belongs to the caller and takes precedence.
+export function biliConfig(plugin, file, env = process.env) {
+  if (plugin !== 'listed' && plugin !== 'desktop-overlay') return { source: 'inactive' };
+  if (env.BILI_CONFIG_FILE !== undefined) return { source: 'environment' };
+  if (file == null) return { source: 'plugin-default' };
+  if (typeof file !== 'string' || !path.isAbsolute(file)) throw Error('biliConfigFile must be an absolute JSON file path');
+  try {
+    if (!fs.statSync(file).isFile()) throw Error();
+    const data = JSON.parse(fs.readFileSync(file, 'utf8'));
+    if (!data || Array.isArray(data) || typeof data !== 'object') throw Error();
+    const interval = data.compress?.nudgeGrowthTokens;
+    if (interval !== undefined && (!Number.isSafeInteger(interval) || interval <= 0)) throw Error();
+  } catch {
+    throw Error('Check biliConfigFile: expected a readable JSON object with a positive integer compress.nudgeGrowthTokens if set');
+  }
+  return { source: 'config', file };
+}
+
 // Keep a choice per DSH conversation, independent of the workdir's current
 // session. Hash opaque IDs to avoid path separators and case-folding collisions.
 function choiceFile(home, sid) {

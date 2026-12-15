@@ -2,6 +2,7 @@
   "lang": "zh",
   "runtime": "auto",
   "withBili": false,
+  "biliConfigFile": null,
   "permissionMode": "workspace-write",
   "agent": {
     "provider": "deepseek-official",
@@ -11,6 +12,8 @@
   "reuseSavedCredentials": false,
   "maxToolLines": 40,
   "contextWarnTokens": 0,
+  "biliNudgeWarnTurns": 2,
+  "cacheDropWarnPoints": 20,
   "attachToWorkspaces": true,
   "nodePath": null,
   "desktop": {

@@ -78,7 +78,8 @@ function sessionIndex(home, onlyId) {
 // particular, a tool may print JSON that itself describes another session.
 function verifyLog(file, selected) {
   const bytes = fs.readFileSync(file);
-  const data = file.endsWith('.zstd') ? decompressFrames(bytes) : bytes.toString('utf8');
+  // A valid prefix may describe a superseded sandbox or working directory.
+  const data = file.endsWith('.zstd') ? decompressFrames(bytes, { requireComplete: true }) : bytes.toString('utf8');
   const lines = data.split('\n');
   let header;
   try { header = JSON.parse(lines[0].replace(/^\uFEFF/, '')); } catch { /* fail closed below */ }

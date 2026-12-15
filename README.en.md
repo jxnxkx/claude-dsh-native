@@ -1,6 +1,6 @@
 # claude-dsh-native
 
-English | [中文](README.md)
+English | [中文](README.md) · [Session statistics in the local release candidate](#session-statistics)
 
 Use **Claude Code or Codex** to send a task to a local [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness) (DSH) agent. You can also give either assistant the title or ID of a conversation you started in DSH Desktop and ask it to continue there.
 
@@ -128,6 +128,38 @@ In one live test, enabling Bili mid-conversation increased context by about 5,70
 - `desktop-overlay` indicates a per-run patch referencing Desktop's installed native plugin and compaction gate. The dispatcher leaves `cordis.patch.yml` unchanged and keeps other Desktop plugins and preferences separate.
 - The overlay stores plugin session data in `$DSH_HOME/dispatch-bili/<profile>/sessions` unless `BILI_SESSIONS_DIR` is set. Check the plugin diagnostics to verify compression for a particular request.
 
+## Verify the Bili settings in a dispatch
+
+To try a different reminder interval in a new session, put the following JSON in a separate UTF-8 file. Set `biliConfigFile` in the dispatch config to its absolute path. The 0.1.219 plugin reported a default interval of 50,000 tokens in our tests. A shorter interval may increase cache rebuild costs. A reminder alone cannot guarantee compression.
+
+```json
+{ "compress": { "nudgeGrowthTokens": 25000 } }
+```
+
+- This option applies to all dispatches with Bili active through an overlay or a registered bundle using this dispatch config. Use a separate dispatch config with `--config` for experiments. The dispatcher passes the file to the plugin without merging Desktop preferences or writing to the file.
+- Check `biliConfigSource` in `--dry-run`. An existing `BILI_CONFIG_FILE` environment variable takes priority, followed by `biliConfigFile`, then the plugin's own discovery. A running proxy may retain earlier settings.
+- After dispatch, check `monitor.latest.profile` and `monitor.latest.nudgeIntervalTokens` in `--session-stats`. The latter comes from the latest plugin diagnostic for that dispatch and is `null` when unavailable. Run `node scripts/smoke-desktop.mjs --custom-bili` for an isolated mock test of the 25,000-token interval in both profiles.
+
+## Session statistics
+
+The **local v0.3.0-rc.1 release candidate** can query an existing session without launching DSH or calling a model. Run one of these commands from the candidate's source directory. Use `--workdir` to narrow an ID or exact-title lookup to one project. With just `--workdir`, the dispatcher looks up the project's current dispatch session.
+
+```bash
+node skill/dsh-native/ds-task.mjs --session-stats --session-id session-EXAMPLE
+node skill/dsh-native/ds-task.mjs --session-stats --session-title "Cache cost review" --workdir ./my-project
+node skill/dsh-native/ds-task.mjs --session-stats --workdir ./my-project
+```
+
+The JSON contains `sessionId` and three other fields.
+
+- `usage` summarizes the local DSH history. The hit rate is total cached input divided by total input. Current and peak input refer to the last and largest requests. Estimated cost uses each record's timestamp and the currently configured rates. Missing timestamps produce a range in `costRangeCNY`. Incomplete history sets `complete` to `false`.
+- `monitor` covers only dispatches monitored by the new version. It counts injected reminders (`nudges`) and `compress` calls (`compressAttempts`) separately. **Only an `applied` receipt counts toward `confirmedFolds`.** A `reason=noop` receipt creates no new block and is excluded. Missing diagnostics leave reminders and confirmations unknown. Tool output can also affect the difference between the first and last input sizes in a turn.
+- `warnings` flags repeated reminders without confirmed compression (`nudges-without-fold`) and sharp drops in cache hit rate (`cache-drop`). Warnings never switch sessions. See [configuration](#configuration) for the thresholds.
+
+The dispatcher reads only diagnostic entries appended by `billion-context` 0.1.219 during the turn. An absolute local path in `ACP_LOG_FILE` takes precedence. When unset, the dispatcher checks `$XDG_STATE_HOME/billion-context/bili.log` (default `~/.local/state/billion-context/bili.log`) and `~/.pi/acp.log`.
+
+The new `~/.dsh/dispatch-stats/<sha256>.jsonl` files store only numbers, enumerated values and status flags. Completed dispatches save a `session-stats.json` snapshot in their log directory. The existing `~/.dsh/dispatch-logs/` files still include tasks and replies. Review them before sharing.
+
 ## Credentials
 
 DSH's stock headless profile reads environment variables and `.env`. Choose the source that matches your account.
@@ -151,7 +183,10 @@ The dispatcher reads `$DSH_HOME/dispatch-config.json` with `DSH_HOME` defaulting
 | `agent` | `{"provider":"deepseek-official","model":"deepseek-flash","reasoningEffort":"max"}` | A supplied object replaces the default. `null` leaves the headless model alone. The SDK path needs a provider and model. |
 | `reuseSavedCredentials` | `false` | Request the saved-credential plugins for the dispatch |
 | `maxToolLines` | `40` | Tool calls displayed in the summary. Also available as `--max-tool-lines`. |
+| `biliConfigFile` | `null` | Optional absolute path to a separate plugin JSON config. The environment takes precedence. |
 | `contextWarnTokens` | `0` | Optional informational threshold. Zero disables the hint. |
+| `biliNudgeWarnTurns` | `2` | Warn after this many consecutive dispatch turns with Bili reminders but no confirmed compression. Zero disables the warning. |
+| `cacheDropWarnPoints` | `20` | Warn when the hit rate drops by at least this many percentage points from the previous turn and uncached input tokens increase. Zero disables the warning. |
 | `attachToWorkspaces` | `true` | Queue project dispatches for Desktop grouping. Pinned sessions skip this queue. |
 | `nodePath` | `null` | Node executable for npm DSH. `DSH_NODE` takes precedence. |
 | `desktop` | See example | Executable or app bundle path, process name and `dsh web` port (3080) |
@@ -163,7 +198,9 @@ Use `read-only` for inspection, `workspace-write` for edits inside the work dire
 
 A dispatch writes the task, events, response, stderr and any generated patch to `~/.dsh/dispatch-logs/<timestamp>/`. These files may contain private project data. Headless logs the DSH JSON stream. The SDK path records corresponding session, status, tool, error and final events.
 
-Usage comes from the difference between the session log totals before and after the task. The estimate uses the configured rates at the task's start time. It may miss auxiliary requests such as title generation, include another writer's usage, or differ from the bill when a task crosses a rate boundary. The sample rates were unchanged when checked against [DeepSeek's pricing page](https://api-docs.deepseek.com/zh-cn/quick_start/pricing) on 2026-12-15. Adjust them for your account and add holidays manually. Make-up workdays follow the configured weekday schedule.
+The dispatch summary estimates the task's cost using the rate at its start time. A task that crosses a rate boundary can yield a different estimate in `--session-stats`, which prices each recorded request separately. Changing the configured rates also changes historical estimates.
+
+The session log may omit auxiliary requests such as title generation. If incomplete history or concurrent writes prevent attribution to a single turn, the dispatcher omits the task's usage and estimate. The sample rates were unchanged when checked against [DeepSeek's pricing page](https://api-docs.deepseek.com/zh-cn/quick_start/pricing) on 2026-12-15. Adjust them for your account and add holidays manually. Make-up workdays follow the configured weekday schedule.
 
 ## Desktop session locks and workspace grouping
 
@@ -190,11 +227,15 @@ The launcher matches canonical paths, creates missing workspaces, skips existing
 
 ```bash
 node --test
+# Verify the archived 177 turns and their costs offline
+node scripts/lab/check-results.mjs
 # Optional offline integration test with DSH Desktop installed
 node scripts/smoke-desktop.mjs
 ```
 
-**Windows, DSH Desktop 0.3.0-rc.2.** Live model tests covered creating and resuming headless sessions and using Bili. In two separate `sdk-preset` trials the installed Claude Code and Codex skill scripts resumed a read-only `standard` conversation and recalled the expected codes. The trials covered ID and exact-title selection. Natural-language triggering in the host applications, macOS 0.3, long live task compression and Desktop refresh after external writes remain unverified.
+**Windows, DSH Desktop 0.3.0-rc.2.** Live model tests covered creating and resuming headless sessions and using Bili. In two separate `sdk-preset` trials the installed Claude Code and Codex skill scripts resumed a read-only `standard` conversation and recalled the expected codes. The trials covered ID and exact-title selection. Natural-language triggering in the host applications, macOS 0.3 and Desktop refresh after external writes remain unverified.
+
+The [Windows long-session experiment](scripts/lab/README.md) recorded 15 T1 reminders, eight compression calls and eight confirmed compressions across 177 turns in nine sessions. It used synthetic tasks. Compression frequency and cost can vary on real projects.
 
 The offline smoke test runs the bundled CLI in a temporary home against a mock model on `127.0.0.1`. It creates a `standard` session via the SDK, resumes by ID, then creates a separate headless conversation and resumes it by ID and by generated title. For each profile, a second process attempts to resume a locked conversation. The test checks that it reports the lock and sends no extra prompt. It also checks the history and reply on the wire, a synthetic DSH skill in both profiles and `deepseek-flash` with `max` effort.
 

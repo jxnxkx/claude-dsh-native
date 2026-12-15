@@ -17,7 +17,8 @@ import { resolveDesktopSession } from '../skill/dsh-native/desktop-sessions.mjs'
 import { resolveRuntime } from '../skill/dsh-native/runtime.mjs';
 import { openSdk } from '../skill/dsh-native/sdk-session.mjs';
 
-const withBili = process.argv.includes('--with-bili');
+const customBili = process.argv.includes('--custom-bili');
+const withBili = customBili || process.argv.includes('--with-bili');
 const sourceModules = path.join(process.env.DSH_HOME || path.join(os.homedir(), '.dsh'), 'profiles', 'desktop', 'node_modules');
 const installer = fileURLToPath(new URL('./install.mjs', import.meta.url));
 const exec = promisify(execFile);
@@ -34,6 +35,10 @@ function stageBili(dsh, url) {
     BILI_RELEASE_NOTES_URL: url, BILI_ADVISORY_URL: url, BILI_UPDATE_POLICY_URL: url,
     BILI_UPSTREAM_PROXY: url, BILI_NOTICES_URL: url,
   });
+  if (customBili) {
+    delete process.env.BILI_CONFIG_FILE;
+    fs.writeFileSync(path.join(home, 'custom.json'), '{"compress":{"nudgeGrowthTokens":25000}}');
+  }
   console.log('Testing a temporary copy of billion-context ' + version);
 }
 
@@ -116,7 +121,8 @@ async function installBoth() {
   const defaults = JSON.parse(fs.readFileSync(file, 'utf8'));
   assert.deepEqual(defaults.agent, agent);
   assert.equal(defaults.runtime, 'auto');
-  fs.writeFileSync(file, JSON.stringify({ ...defaults, desktop, attachToWorkspaces: false }));
+  const biliConfigFile = customBili ? path.join(home, 'custom.json') : null;
+  fs.writeFileSync(file, JSON.stringify({ ...defaults, desktop, attachToWorkspaces: false, biliConfigFile }));
   for (const entry of [claude, codex]) {
     const { stdout } = await exec(process.execPath, [entry, '--dry-run', '--workdir', workDir], {
       cwd: workDir, windowsHide: true, timeout: 15000,
@@ -162,6 +168,17 @@ async function seed(runtime) {
   console.log('OK: sdk-preset created a standard session via the local mock');
 }
 
+async function stats(entry, id) {
+  const { stdout } = await exec(process.execPath, [entry, '--session-stats', '--session-id', id], {
+    cwd: workDir, windowsHide: true, timeout: 10000,
+  });
+  assert.doesNotMatch(stdout, /MOCK_REPLY|FOLD_ORIGINAL|FOLD_SUMMARY|domain-probe|offline-test-only/);
+  const view = JSON.parse(stdout);
+  assert.equal(view.sessionId, id);
+  assert.equal(view.usage.complete, true, stdout);
+  return view;
+}
+
 async function run(entry, task, id, byTitle = false) {
   const args = [entry, '--mode', 'read-only', '--task', task];
   // Set the choice only on the first dispatch into each conversation.
@@ -205,6 +222,10 @@ try {
   assert.equal(requests.length, 2);
   assert.match(JSON.stringify(requests[1].messages), /PRESET_FIRST.*MOCK_REPLY_1.*PRESET_SECOND/);
   console.log('OK: explicit session ID preserved the preset and its history');
+  const preset = await stats(codex, sessionId);
+  assert.equal(preset.usage.turns, 2);
+  assert.equal(preset.monitor.dispatches, 1);
+  assert.equal(preset.monitor.latest.requests, 1);
   const first = await run(claude, 'HEADLESS_FIRST');
   const id = first.match(/session-[\w-]+/)?.[0];
   assert.ok(id && id !== sessionId, first);
@@ -225,6 +246,12 @@ try {
   assert.equal(requests.length, 5);
   assert.match(JSON.stringify(requests[4].messages), /HEADLESS_SECOND.*MOCK_REPLY_4.*HEADLESS_THIRD/);
   console.log('OK: Claude Code to Codex to Claude Code preserved the ID and history across the two skill copies');
+  const resumed = await stats(codex, id);
+  assert.equal(resumed.usage.turns, 3);
+  assert.equal(resumed.usage.requests, 3);
+  assert.equal(resumed.monitor.dispatches, 3);
+  assert.equal(resumed.monitor.latest.turn, 3);
+  console.log('OK: both clients read the same local counters, excluding lock failures and pre-monitor turns');
   if (withBili) {
     await run(codex, 'HEADLESS_COMPRESS', id);
     await run(claude, 'HEADLESS_VERIFY', id);
@@ -240,10 +267,26 @@ try {
       assert.match(messages, /TAIL_UNCHANGED/);
     }
     console.log('OK: ID and title reused Bili without a flag and kept the summary across CLI invocations');
+    const folded = await stats(codex, id);
+    assert.equal(folded.usage.requests, 6);
+    assert.equal(folded.monitor.dispatches, 5);
+    assert.equal(folded.monitor.compressAttempts, 1, JSON.stringify(folded.monitor));
+    assert.equal(folded.monitor.confirmedFolds, 1, JSON.stringify(folded.monitor));
+    assert.equal(folded.monitor.lastFold.turn, 4);
+    assert.equal(folded.monitor.observedDispatches, 5, JSON.stringify(folded.monitor));
+    const interval = customBili ? 25000 : 50000;
+    assert.equal(folded.monitor.latest.nudgeIntervalTokens, interval);
+    assert.equal(preset.monitor.latest.nudgeIntervalTokens, interval);
+    if (customBili) assert.equal(fs.readFileSync(path.join(home, 'custom.json'), 'utf8'), '{"compress":{"nudgeGrowthTokens":25000}}');
+    console.log('OK: both profiles reported a reminder interval of ' + interval + ' tokens');
+    console.log('OK: one confirmed fold on turn 4 agreed with actual request bodies on turns 4 and 5');
     await run(codex, 'PRESET_THIRD', sessionId);
     assert.equal(requests.length, 9);
     assert.match(JSON.stringify(requests[8].messages), /PRESET_SECOND.*MOCK_REPLY_2.*PRESET_THIRD/);
     assert.ok(requests[8].tools.some(t => t.name === 'compress'));
+    const presetAgain = await stats(claude, sessionId);
+    assert.equal(presetAgain.monitor.observedDispatches, 2, JSON.stringify(presetAgain.monitor));
+    assert.equal(presetAgain.monitor.confirmedFolds, 0);
     console.log('OK: the preset also reused Bili on its next dispatch without a flag');
   }
   for (const body of requests) {

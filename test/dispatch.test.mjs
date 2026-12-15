@@ -157,6 +157,7 @@ test('42 tool calls, 41 runs and 240k tokens do not rotate the session or discar
   const r = f.run('--workdir',f.cwd,'--task',text);
   assert.equal(r.status,0,r.stderr);
   assert.match(r.stdout,/240000 tokens/);
+  assert.match(r.stdout,/费用未知/);
   assert.match(r.stdout,/其余 2 次/);
   assert.doesNotMatch(r.stdout,/--new-session/);
   const [call] = f.calls();
@@ -305,4 +306,62 @@ test('implicit resume never falls back for a missing plugin or the lock of anoth
   assert.equal(r.status, 1);
   assert.equal(f.calls().length, 1);
   assert.equal(JSON.parse(fs.readFileSync(f.registry))[key].sessionId, 'mine');
+});
+
+test('read-only stats by title, ID and current directory agree without a DSH installation', t => {
+  const f = fixture(t);
+  const id = 'session-stats-demo';
+  f.add(id, '部署进度');
+  const dir = path.join(f.home, 'sessions', id);
+  fs.mkdirSync(dir, { recursive: true });
+  const events = [
+    { type: 'session', id, cwd: f.cwd },
+    { type: 'session/title', data: { title: '部署进度' } },
+    { type: 'assistant/message', time: Date.now(), data: { turn: 1, text: 'private-reply',
+      usage: { inputTokens: 30000, cacheReadTokens: 180000, outputTokens: 13 } } },
+  ];
+  fs.writeFileSync(path.join(dir, 'session.v4.jsonl'), events.map(e => JSON.stringify(e)).join('\n'));
+  const workKey = process.platform === 'win32' ? f.cwd.toLowerCase() : f.cwd;
+  const registry = JSON.stringify({ [workKey]: { sessionId: id, runs: 42 } });
+  fs.writeFileSync(f.registry, registry);
+  const before = fs.readdirSync(f.home, { recursive: true });
+  for (const selector of [['--session-id', id], ['--session-title', '部署进度', '--workdir', f.cwd], ['--workdir', f.cwd]]) {
+    const result = f.run('--session-stats', ...selector);
+    assert.equal(result.status, 0, result.stderr);
+    assert.doesNotMatch(result.stdout, /private-reply|部署进度|中文 dir/);
+    const view = JSON.parse(result.stdout);
+    assert.equal(view.sessionId, id);
+    assert.equal(view.usage.turns, 1);
+    assert.equal(view.usage.lastPromptTokens, 210000);
+    assert.equal(view.monitor.confirmedFolds, null);
+  }
+  for (const conflict of [[], ['--one-off'], ['--task', 'ignored'], ['--list-sessions'], ['--dry-run'], ['--with-bili']]) {
+    assert.equal(f.run('--session-stats', ...(conflict.length ? ['--session-id',id] : []), ...conflict).status, 2);
+  }
+  assert.equal(f.run('--session-stats','--session-id','unknown').status, 1);
+  assert.equal(fs.readFileSync(f.registry, 'utf8'), registry);
+  assert.deepEqual(fs.readdirSync(f.home, { recursive: true }), before);
+});
+
+test('lock, wrong session ID and preview never produce a monitor entry', t => {
+  const f = fixture(t);
+  fs.writeFileSync(f.bin, fakeRunner);
+  const args = ['--workdir', f.cwd, '--session-id', 'foo', '--task', 'restricted'];
+  assert.equal(f.run(...args, '--dry-run').status, 0);
+  f.env.FAIL = 'session "foo" is already owned by an active write handle';
+  assert.equal(f.run(...args).status, 1);
+  delete f.env.FAIL;
+  f.env.RETURN_ID = 'other';
+  assert.equal(f.run(...args).status, 1);
+  assert.equal(fs.existsSync(path.join(f.home, 'dispatch-stats')), false);
+});
+
+test('a stats write error is informational and cannot retry a completed dispatch', t => {
+  const f = fixture(t);
+  fs.writeFileSync(f.bin, fakeRunner);
+  fs.writeFileSync(path.join(f.home, 'dispatch-stats'), 'not a directory');
+  const result = f.run('--workdir', f.cwd, '--task', 'exec-once');
+  assert.equal(result.status, 0, result.stderr);
+  assert.match(result.stdout, /统计未能完整保存/);
+  assert.equal(f.calls().length, 1);
 });

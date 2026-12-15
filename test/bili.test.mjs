@@ -5,7 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { spawnSync } from 'node:child_process';
-import { buildBiliOverlay, resolveBiliChoice, saveBiliChoice } from '../skill/dsh-native/bili.mjs';
+import { biliConfig, buildBiliOverlay, resolveBiliChoice, saveBiliChoice } from '../skill/dsh-native/bili.mjs';
 
 const templates = {
   desktop: ['@deepseek-ai/dsh-base', '@deepseek-ai/dsh-web-app'],
@@ -199,4 +199,23 @@ test('a redirected plugin directory cannot substitute a different local package'
   fs.renameSync(pkg, elsewhere);
   fs.symlinkSync(elsewhere, pkg, process.platform === 'win32' ? 'junction' : 'dir');
   assert.throws(overlay, /escapes the desktop plugin directory/);
+});
+
+test('optional Bili file is passed only for active plugins and never overrides the caller', t => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'bili-config-'));
+  t.after(() => fs.rmSync(home, { recursive: true, force: true }));
+  const file = path.join(home, '独立设置.json');
+  assert.deepEqual(biliConfig('not-listed', file, {}), { source: 'inactive' });
+  assert.deepEqual(biliConfig('listed', file, { BILI_CONFIG_FILE: 'explicit-path' }), { source: 'environment' });
+  assert.deepEqual(biliConfig('listed', null, {}), { source: 'plugin-default' });
+  assert.throws(() => biliConfig('listed', 'not-an-absolute-path', {}), /absolute/);
+  assert.throws(() => biliConfig('listed', file, {}), /readable JSON/);
+  for (const value of ['null', '[]', '{"compress":{"nudgeGrowthTokens":0}}', 'private text']) {
+    fs.writeFileSync(file, value);
+    assert.throws(() => biliConfig('desktop-overlay', file, {}), e => /biliConfigFile/.test(e.message) && !e.message.includes(value));
+  }
+  const value = '{"compress":{"nudgeGrowthTokens":25000}}';
+  fs.writeFileSync(file, value);
+  assert.deepEqual(biliConfig('desktop-overlay', file, {}), { source: 'config', file });
+  assert.equal(fs.readFileSync(file, 'utf8'), value);
 });

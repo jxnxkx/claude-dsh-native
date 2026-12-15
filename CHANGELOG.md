@@ -1,5 +1,13 @@
 # 更新记录
 
+## v0.3.0-rc.1 · 本地候选版
+
+- 派发结果增加会话累计用量、输入峰值、按输入量加权的缓存命中率和累计费用估算。新增 [`--session-stats` 只读查询](README.md#会话统计)，支持通过会话 ID、精确标题或项目目录定位。
+- Bili 监测区分提醒、调用和实际确认的折叠。报告本轮实际观测到的提醒间隔，允许通过 `biliConfigFile` 指定独立的插件 JSON 配置。保留原有 Profile 和 Bili 开关，默认不改变提醒间隔。
+- 连续 2 轮有提醒但未确认折叠，或相邻轮缓存命中率下降至少 20 个百分点且未命中量增加时给出提示。两个阈值均可设为 0 关闭。提示不会新开会话或强制折叠。
+- 残缺的历史用量标注为不完整，旧日志缺少计价时间时显示区间。指定会话的压缩日志损坏时，接续预检会停止，避免采用过期的权限信息。
+- Windows Desktop 0.3.0-rc.2 和 billion-context 0.1.219 的[合成会话验收记录](scripts/lab/README.md)随源码提供。macOS 0.3 待真机验证。
+
 ## v0.2.0 · Desktop 集成、对话接续和 Bili Context
 
 在 Windows 上，Claude Code 和 Codex 可以调用 DeepSeek Harness Desktop 随附的运行时，继续同一个 DeepSeek 会话。适用于装有 Desktop 0.3.0-rc.2 的环境。运行派发脚本仍需 Node.js 22.19 或更新版本。

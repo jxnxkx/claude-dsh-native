@@ -2,7 +2,7 @@
 
 [English](README.en.md) | 中文
 
-[v0.2.0 更新与升级说明](CHANGELOG.md) · [macOS 0.3 验证步骤](#macos)
+[v0.2.0 更新与升级说明](CHANGELOG.md) · [本地候选版会话统计](#会话统计) · [macOS 0.3 验证步骤](#macos)
 
 > 在 Claude Code 或 Codex 中，让本机 DeepSeek Harness 执行任务，按目录、对话标题或 ID 接续，汇总工具调用、Token 用量和费用估算。
 
@@ -111,6 +111,38 @@ node skill/dsh-native/ds-task.mjs --session-id session-EXAMPLE --task "继续核
 
 插件可能启动本地代理、写入会话缓存并检查更新。临时接入时默认指定 `~/.dsh/dispatch-bili/<profile>/sessions` 作为插件存储目录，尊重已有 `BILI_SESSIONS_DIR`。接入会调整 DSH 原生压缩策略。请先用独立的测试会话验证，勿将插件登记或补丁生成视为已完成折叠。
 
+### 验证派发使用的 Bili 参数
+
+在新会话中单独试验提醒间隔时，把以下内容存到独立的 UTF-8 JSON 文件，再把该文件的绝对路径填入派发配置的 `biliConfigFile`。示例用 25,000 tokens，插件 0.1.219 在本次测试中的默认间隔是 50,000。间隔是触发提醒的条件之一，模型可能跳过折叠。
+
+```json
+{ "compress": { "nudgeGrowthTokens": 25000 } }
+```
+
+- 通过 `--with-bili` 接入或在目标 Profile 登记插件后才使用此设置。文件是插件独立配置，派发器不会合并 Desktop 设置，不会写入该文件。它适用于使用同一派发配置的 Bili 会话。只想测试时，可以用 `--config` 指定独立的派发配置。
+- `--dry-run` 的 `biliConfigSource` 表示参数来源，已有 `BILI_CONFIG_FILE` 环境变量优先，其次是 `biliConfigFile`，再由插件自行查找配置。已运行的插件代理可能沿用启动时的设置。
+- 派发后检查 `--session-stats` 中的 `monitor.latest.profile` 和 `monitor.latest.nudgeIntervalTokens`。后者取本轮日志最后一次报告的间隔，缺少证据时为 `null`。这能核对派发端实际使用的参数。现有样本中，提前提醒可能增加缓存重建成本，建议保留原有默认设置。
+
+### 会话统计
+
+**v0.3.0-rc.1 本地候选版**支持只读查询已有会话，无需启动 DSH 或调用模型。在候选版源码根目录任选一条命令。按 ID 或精确标题查询时可加 `--workdir` 限定项目，只传目录则查询该项目的当前派发会话。
+
+```bash
+node skill/dsh-native/ds-task.mjs --session-stats --session-id session-EXAMPLE
+node skill/dsh-native/ds-task.mjs --session-stats --session-title "数据清洗方案" --workdir ./my-project
+node skill/dsh-native/ds-task.mjs --session-stats --workdir ./my-project
+```
+
+输出的 JSON 包含 `sessionId` 和以下三项。
+
+- `usage` 汇总 DSH 本地历史。缓存命中率等于累计命中输入量除以累计输入量。当前输入量取最后一次请求，峰值取所有请求中的最大值。费用按每条记录的时间和当前配置的单价累计，缺少时间戳时给出估价区间 `costRangeCNY`。历史不完整时 `complete` 为 `false`。
+- `monitor` 只覆盖新版实际监测的派发轮次。插件注入的提醒（`nudges`）和模型调用 `compress` 的次数（`compressAttempts`）分别统计。**只有插件明确返回 `applied` 才计入 `confirmedFolds`**，没有新增折叠块的 `reason=noop` 会被排除。缺少诊断时，提醒和确认次数未知。工具输出也会影响本轮首末请求的输入量差值。
+- `warnings` 提示连续收到提醒却没有确认折叠（`nudges-without-fold`）、缓存命中率骤降（`cache-drop`）等情况。提示不会切换会话，阈值见[配置文件](#配置文件)。
+
+派发器只读取 `billion-context` 0.1.219 本轮追加的诊断日志。优先使用 `ACP_LOG_FILE` 指定的本机绝对路径。未设置时检查 `$XDG_STATE_HOME/billion-context/bili.log`（默认 `~/.local/state/billion-context/bili.log`）和 `~/.pi/acp.log`。
+
+新增的 `~/.dsh/dispatch-stats/<sha256>.jsonl` 只保存数值和枚举等状态，不含对话正文。派发完成后，统计快照保存在对应日志目录的 `session-stats.json`。原有 `~/.dsh/dispatch-logs/` 仍保存任务和回复，分享前请检查内容。
+
 ### macOS
 
 Desktop 0.3 的 macOS 真机兼容性待验证。默认探测位置是 `/Applications/DeepSeek Harness.app`。在解压后的项目根目录运行以下命令，可单独验证 Desktop 内置入口，避免自动回退到 npm 版影响判断。
@@ -122,7 +154,7 @@ node skill/dsh-native/ds-task.mjs --runtime desktop --new-session --dry-run
 node scripts/smoke-desktop.mjs
 ```
 
-预检应显示 `runtime` 为 `desktop` 和对应的内置版本。集成测试会在临时目录安装两份 Skill，使用本机模拟模型核对接续和会话锁。若已安装可信的 Bili Context，可选跑 `node scripts/smoke-desktop.mjs --with-bili`，额外核对折叠摘要。记录操作系统、芯片、Node、DSH 和测试结果即可。
+预检应显示 `runtime` 为 `desktop` 和对应的内置版本。集成测试会在临时目录安装两份 Skill，使用本机模拟模型核对接续和会话锁。若已安装可信的 Bili Context，可选跑 `node scripts/smoke-desktop.mjs --with-bili`，额外核对折叠摘要和默认提醒间隔。用 `node scripts/smoke-desktop.mjs --custom-bili` 在临时目录验证两个 Profile 都收到 25,000 的覆盖值。记录操作系统、芯片、Node、DSH 和测试结果即可。
 
 以下为旧版 DSH 0.2.1-rc.3 在 macOS 26（Apple Silicon）上的使用经验。若使用 Homebrew 安装 Node 24，可运行 `brew install node@24`，并把 `$(brew --prefix node@24)/bin` 加入 PATH。安装 Skill 后可运行 `node ~/.claude/skills/dsh-native/open-desktop.mjs --create-shortcut` 创建启动入口。
 
@@ -168,7 +200,10 @@ node scripts/smoke-desktop.mjs
 | `maxToolLines` | `40` | 汇总里列出的工具调用条数 |
 | `withBili` | `false` | 没有显式开关和会话记录时使用的默认值。设为 `true` 可让新会话默认请求 Bili。 |
 | `runtime` | `auto` | 桌面优先，也可指定 `desktop` 或 `npm` |
+| `biliConfigFile` | `null` | 可选的独立插件 JSON 文件绝对路径。已有环境变量优先。 |
 | `contextWarnTokens` | `0` | 正数开启提醒，不换会话。原配置保留 |
+| `biliNudgeWarnTurns` | `2` | 连续收到 Bili 提醒且没有确认折叠的派发轮数达到阈值时提示。设为 `0` 关闭。 |
+| `cacheDropWarnPoints` | `20` | 相邻两轮缓存命中率的降幅达到阈值（百分点），且未命中输入量增加时提示。设为 `0` 关闭。 |
 | `attachToWorkspaces` | `true` | 把派发的会话记进待登记队列，供 `open-desktop.mjs` 挂到 Desktop 的工作区 |
 | `nodePath` | `null` | 用来跑 dsh 的 Node（需 22.19+）。`null` 时：运行脚本的 Node 够新就用它，否则从 PATH 和常见安装位置找。环境变量 `DSH_NODE` 优先 |
 | `desktop` | 见下文 | `path`（Desktop 程序位置）、`processName`（用来判断它是否在运行；macOS 上默认留空，按 .app 包路径判断）、`webPort`（`dsh web` 的端口，默认 3080）。值为 `null` 时用平台默认 |
@@ -239,15 +274,16 @@ Desktop 的位置默认是：Windows `%LOCALAPPDATA%\Programs\DeepSeek Harness\D
 
 - 只是估算，以 DeepSeek 开放平台账单为准。
 - 法定节假日按闲时价，需要你自己在 `holidays` 里填日期；调休上班日只按星期几判断，不会自动识别。
-- 整次运行按**开始时刻**所在时段计价，跨越高峰/闲时边界的长任务会有偏差。
+- 单次派发摘要按**开始时刻**所在时段计价，跨时段任务可能有偏差。`--session-stats` 按记录时间分段估算，修改单价后会按新配置重算历史费用。
 - 只统计 dsh 会话日志里记录的模型请求；dsh 生成会话标题等辅助请求不计入。
-- 如果另一个进程正在往同一会话写入（例如排队等锁），本次的差值可能混进它的请求。
+- 如果历史残缺，或有其他进程在派发期间追加了多轮记录，脚本无法确认哪些请求属于本轮时会省略本轮用量和估价。
 
 ## 已测试的版本
 
 - Windows，Desktop 内置 dsh 0.3.0-rc.2，系统 Node 24.15。使用临时目录和本机模拟模型验证普通会话、带标准预设会话、中文标题、ID、历史内容、技能发现和 max 请求参数。两个 Profile 都通过了跨进程写入锁测试，第二个进程提示锁冲突且没有发出额外的模型请求。
 - 可选的 `--with-bili` 测试运行已安装的 billion-context 0.1.219 临时副本，在两个 Profile 检查工具注册。headless 只在第一次派发显式开启 Bili，后续按 ID 和中文标题接续。模拟模型调用 `compress` 后，新进程的请求仍保留摘要和近期消息，旧原文消失。
-- 2026-12-15，Windows Desktop `0.3.0-rc.2` 真实模型测试覆盖 headless 新开、接续和 Bili。另用 `sdk-preset` 创建两条独立的 `standard` 测试会话，分别从临时安装的 Claude Code 和 Codex Skill 路径按 ID、标题接续。两端均在原 ID 上正确取回校验词，且保留只读权限。测试直接运行已安装的脚本，未覆盖两个客户端界面的自然语言触发。真实长任务的主动折叠时机和节省金额待验证。
+- 2026-12-15，Windows Desktop `0.3.0-rc.2` 真实模型测试覆盖 headless 新开、接续和 Bili。另用 `sdk-preset` 创建两条独立的 `standard` 测试会话，分别从临时安装的 Claude Code 和 Codex Skill 路径按 ID、标题接续。两端均在原 ID 上正确取回校验词，且保留只读权限。测试直接运行已安装的脚本，未覆盖两个客户端界面的自然语言触发。
+- [Windows 长会话实验](scripts/lab/README.md)使用合成任务，9 个会话共 177 轮，记录了 15 次 T1 提醒、8 次压缩调用和 8 次确认折叠。实际项目的折叠频率和费用可能不同。
 
 较早版本的实测记录如下。
 
@@ -262,6 +298,8 @@ dsh 是开发者预览版，事件格式、profile 插件 id、会话日志格�
 
 ```bash
 node --test
+# 离线核对仓库归档的 177 轮统计和费用，不调用模型
+node scripts/lab/check-results.mjs
 # 已安装 Desktop 时，可执行隔离的本机集成测试
 node scripts/smoke-desktop.mjs
 # 需要本机 Desktop 安装了可信的 billion-context
