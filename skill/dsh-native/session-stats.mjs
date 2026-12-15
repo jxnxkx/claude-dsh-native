@@ -3,6 +3,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { createHash } from 'node:crypto';
+import { BILI_INTERVALS } from './bili.mjs';
 import { isPeak } from './pricing.mjs';
 import { dshHome, sessionHistory } from './session-usage.mjs';
 
@@ -69,12 +70,13 @@ function addedRequests(before, after) {
   return added.every(r => r.turn === after.turns) ? totals(added) : null;
 }
 
-export function dispatchRecord({ before, after, profile, plugin, toolCalls, diagnostics }) {
+export function dispatchRecord({ before, after, profile, plugin, biliPreset, toolCalls, diagnostics }) {
   const delta = addedRequests(before, after);
   const observed = diagnostics?.observed === true;
   const calls = name => toolCalls.filter(e => (e.tool ?? e.name) === name).length;
   return {
     profile, bili: ['desktop-overlay', 'listed'].includes(plugin),
+    ...(biliPreset ? { biliPreset } : {}),
     turn: delta ? after.turns : null, requests: delta?.requests ?? null,
     hit: delta?.hit ?? null, miss: delta?.miss ?? null, out: delta?.out ?? null,
     firstPromptTokens: delta?.firstPromptTokens ?? null, lastPromptTokens: delta?.lastPromptTokens ?? null,
@@ -91,8 +93,9 @@ function clean(r) {
       typeof r.observed !== 'boolean' || !valid(r.compressAttempts) || !valid(r.decompressAttempts) ||
       !(r.observed ? valid(r.nudges) && valid(r.applied) : r.nudges === null && r.applied === null) ||
       !(r.turn === null ? fields.every(k => r[k] === null) : r.turn && r.requests && fields.every(k => valid(r[k])))) return null;
-  const { profile, bili, observed, nudges, applied, compressAttempts, decompressAttempts } = r;
-  return { profile, bili, observed, nudges, applied, compressAttempts, decompressAttempts,
+  const { profile, bili, biliPreset, observed, nudges, applied, compressAttempts, decompressAttempts } = r;
+  if (biliPreset != null && (!bili || typeof biliPreset !== 'string' || !Object.hasOwn(BILI_INTERVALS, biliPreset))) return null;
+  return { profile, bili, ...(biliPreset ? { biliPreset } : {}), observed, nudges, applied, compressAttempts, decompressAttempts,
     nudgeIntervalTokens: observed && valid(r.nudgeIntervalTokens) ? r.nudgeIntervalTokens : null,
     ...Object.fromEntries(fields.map(k => [k, r[k]])) };
 }
@@ -162,6 +165,10 @@ export function sessionStats(sessionId, cfg, home = dshHome(), history = session
     } else if (r.nudges && r.turn) monitor.consecutiveNudgedTurns++;
   }
   const warnings = [];
+  const selected = monitor.latest?.biliPreset;
+  if (selected && monitor.latest.nudgeIntervalTokens !== BILI_INTERVALS[selected]) {
+    warnings.push(monitor.latest.nudgeIntervalTokens == null ? 'bili-preset-unverified' : 'bili-preset-mismatch');
+  }
   // A later turn outside the dispatcher breaks both comparisons.
   if (!comparable(history) || !usage.turns || usage.turns !== monitor.latest?.turn) {
     monitor.consecutiveNudgedTurns = 0;
@@ -198,6 +205,12 @@ export function formatStats({ usage: u, monitor: m, warnings }, lang) {
       ? 'Bili: latest ' + observed + interval + ', observed ' + m.observedDispatches + '/' + m.dispatches + ' dispatches, nudges ' + (m.nudges ?? '?') + ', compress calls ' + m.compressAttempts + ', confirmed folds ' + (m.confirmedFolds ?? '?') + (f ? ', latest fold turn ' + (f.turn ?? '?') + change : '')
       : 'Bili：本轮' + observed + interval + '，已观测 ' + m.observedDispatches + '/' + m.dispatches + ' 次派发，提醒 ' + (m.nudges ?? '?') + ' 次，尝试压缩 ' + m.compressAttempts + ' 次，确认折叠 ' + (m.confirmedFolds ?? '?') + ' 次' + (f ? '，最近在第 ' + (f.turn ?? '?') + ' 轮' + change : ''));
   }
+  if (warnings.includes('bili-preset-unverified')) lines.push(en
+    ? 'Bili preset ' + r.biliPreset + ' requested. No interval was observed.'
+    : '已请求 Bili 预设 ' + r.biliPreset + '，本轮未观测到间隔，暂时无法核实。');
+  if (warnings.includes('bili-preset-mismatch')) lines.push(en
+    ? 'Bili preset ' + r.biliPreset + ' differs from the observed interval. Check provider and model overrides.'
+    : 'Bili 预设 ' + r.biliPreset + ' 与实测间隔不符，请检查服务商或模型配置是否另设间隔。');
   if (warnings.includes('nudges-without-fold')) lines.push(en
     ? 'Note: nudges without a confirmed fold for ' + m.consecutiveNudgedTurns + ' consecutive turns.'
     : '提示：连续 ' + m.consecutiveNudgedTurns + ' 轮收到提醒，尚未确认折叠。');

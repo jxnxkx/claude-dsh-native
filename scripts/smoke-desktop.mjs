@@ -11,14 +11,24 @@ import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { promisify } from 'node:util';
+import { parseArgs, promisify } from 'node:util';
 import { desktopDefaults } from '../skill/dsh-native/desktop-status.mjs';
 import { resolveDesktopSession } from '../skill/dsh-native/desktop-sessions.mjs';
 import { resolveRuntime } from '../skill/dsh-native/runtime.mjs';
 import { openSdk } from '../skill/dsh-native/sdk-session.mjs';
 
-const customBili = process.argv.includes('--custom-bili');
-const withBili = customBili || process.argv.includes('--with-bili');
+const { values } = parseArgs({ options: {
+  'with-bili': { type: 'boolean' }, 'custom-bili': { type: 'boolean' }, 'bili-preset': { type: 'string' },
+} });
+const customBili = values['custom-bili'];
+const biliPreset = values['bili-preset'];
+const intervals = { '256k': 256000, '400k': 400000, '500k': 500000 };
+if (biliPreset !== undefined && !Object.hasOwn(intervals, biliPreset)) {
+  throw new Error('--bili-preset must be 256k, 400k or 500k');
+}
+const withBili = !!(biliPreset || customBili || values['with-bili']);
+const interval = biliPreset ? intervals[biliPreset] : customBili ? 25000 : 50000;
+const baseConfig = '{"compress":{"nudgeGrowthTokens":25000}}';
 const sourceModules = path.join(process.env.DSH_HOME || path.join(os.homedir(), '.dsh'), 'profiles', 'desktop', 'node_modules');
 const installer = fileURLToPath(new URL('./install.mjs', import.meta.url));
 const exec = promisify(execFile);
@@ -30,15 +40,14 @@ function stageBili(dsh, url) {
   Object.assign(process.env, {
     XDG_CONFIG_HOME: path.join(home, 'config'), XDG_DATA_HOME: path.join(home, 'data'),
     XDG_STATE_HOME: path.join(home, 'state'), XDG_CACHE_HOME: path.join(home, 'cache'),
-    BILI_CONFIG_FILE: path.join(home, 'bili.json'), BILI_SQLITE_AUTO_DOWNLOAD: '0',
+    BILI_CONFIG_FILE: baseConfigFile, BILI_SQLITE_AUTO_DOWNLOAD: '0',
     ACP_AUTO_UPDATE: '0', BILI_ADVISORY_CHECK: '0', BILI_RELEASE_NOTES_CHECK: '0',
     BILI_RELEASE_NOTES_URL: url, BILI_ADVISORY_URL: url, BILI_UPDATE_POLICY_URL: url,
     BILI_UPSTREAM_PROXY: url, BILI_NOTICES_URL: url,
   });
-  if (customBili) {
-    delete process.env.BILI_CONFIG_FILE;
-    fs.writeFileSync(path.join(home, 'custom.json'), '{"compress":{"nudgeGrowthTokens":25000}}');
-  }
+  // Test the preset against a real, non-default input without touching user settings.
+  if (customBili && !biliPreset) delete process.env.BILI_CONFIG_FILE;
+  if (customBili || biliPreset) fs.writeFileSync(baseConfigFile, baseConfig);
   console.log('Testing a temporary copy of billion-context ' + version);
 }
 
@@ -105,6 +114,7 @@ server.on('connect', (req, socket, head) => {
 });
 
 const home = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-desktop-smoke-')));
+const baseConfigFile = path.join(home, customBili ? 'custom.json' : 'bili.json');
 const workDir = path.join(home, '测试 project');
 const stderrPath = path.join(home, 'sdk.log');
 const sessionId = 'session-' + randomUUID();
@@ -121,13 +131,22 @@ async function installBoth() {
   const defaults = JSON.parse(fs.readFileSync(file, 'utf8'));
   assert.deepEqual(defaults.agent, agent);
   assert.equal(defaults.runtime, 'auto');
-  const biliConfigFile = customBili ? path.join(home, 'custom.json') : null;
+  const biliConfigFile = customBili ? baseConfigFile : null;
   fs.writeFileSync(file, JSON.stringify({ ...defaults, desktop, attachToWorkspaces: false, biliConfigFile }));
   for (const entry of [claude, codex]) {
-    const { stdout } = await exec(process.execPath, [entry, '--dry-run', '--workdir', workDir], {
+    const args = [entry, '--dry-run', '--workdir', workDir];
+    if (biliPreset) args.push('--bili-preset', biliPreset);
+    const { stdout } = await exec(process.execPath, args, {
       cwd: workDir, windowsHide: true, timeout: 15000,
     });
-    assert.equal(JSON.parse(stdout).runtime, 'desktop');
+    const preview = JSON.parse(stdout);
+    assert.equal(preview.runtime, 'desktop');
+    if (biliPreset) {
+      assert.equal(preview.biliConfigSource, 'environment');
+      assert.equal(preview.biliNudgeGrowthTokens, interval);
+      assert.equal(preview.biliPreset, biliPreset);
+      assert.equal(preview.withBili, true);
+    }
   }
   assert.equal(requests.length, 0);
   console.log('OK: both installed skill copies auto-selected Desktop without a model request');
@@ -176,19 +195,28 @@ async function stats(entry, id) {
   const view = JSON.parse(stdout);
   assert.equal(view.sessionId, id);
   assert.equal(view.usage.complete, true, stdout);
+  if (withBili) assert.equal(view.monitor.latest.nudgeIntervalTokens, interval, JSON.stringify(view.monitor.latest));
+  if (biliPreset) {
+    assert.equal(view.monitor.latest.biliPreset, biliPreset);
+    assert.ok(!view.warnings.some(w => w.startsWith('bili-preset-')));
+  }
   return view;
 }
 
 async function run(entry, task, id, byTitle = false) {
   const args = [entry, '--mode', 'read-only', '--task', task];
   // Set the choice only on the first dispatch into each conversation.
-  if (withBili && (!id || task === 'PRESET_SECOND')) args.push('--with-bili');
+  if (withBili && (!id || task === 'PRESET_SECOND')) {
+    if (biliPreset) args.push('--bili-preset', biliPreset);
+    else args.push('--with-bili');
+  }
   if (byTitle) args.push('--session-title', title);
   else {
     args.push('--workdir', workDir);
     if (id) args.push('--session-id', id);
   }
   const { stdout } = await exec(process.execPath, args, { cwd: workDir, windowsHide: true, timeout: 45000 });
+  if (customBili || biliPreset) assert.equal(fs.readFileSync(baseConfigFile, 'utf8'), baseConfig);
   assert.match(stdout, /DSH: desktop /);
   assert.ok(stdout.includes('MOCK_REPLY_' + requests.length), stdout);
   if (id) assert.ok(stdout.includes(id), stdout);
@@ -229,6 +257,7 @@ try {
   const first = await run(claude, 'HEADLESS_FIRST');
   const id = first.match(/session-[\w-]+/)?.[0];
   assert.ok(id && id !== sessionId, first);
+  if (biliPreset) await stats(codex, id);
   const pending = run(codex, 'HEADLESS_SECOND', id);
   try {
     await Promise.race([headlessReady.promise, pending]);
@@ -240,6 +269,7 @@ try {
   assert.equal(requests.length, 4);
   assert.match(JSON.stringify(requests[3].messages), /HEADLESS_FIRST.*MOCK_REPLY_3.*HEADLESS_SECOND/);
   assert.doesNotMatch(JSON.stringify(requests[3].messages), /PRESET_FIRST/);
+  if (biliPreset) await stats(claude, id);
   console.log('OK: headless session resumed independently with its own history');
   assert.equal(resolveDesktopSession({ id }).title, title);
   await run(claude, 'HEADLESS_THIRD', id, true);
@@ -274,11 +304,6 @@ try {
     assert.equal(folded.monitor.confirmedFolds, 1, JSON.stringify(folded.monitor));
     assert.equal(folded.monitor.lastFold.turn, 4);
     assert.equal(folded.monitor.observedDispatches, 5, JSON.stringify(folded.monitor));
-    const interval = customBili ? 25000 : 50000;
-    assert.equal(folded.monitor.latest.nudgeIntervalTokens, interval);
-    assert.equal(preset.monitor.latest.nudgeIntervalTokens, interval);
-    if (customBili) assert.equal(fs.readFileSync(path.join(home, 'custom.json'), 'utf8'), '{"compress":{"nudgeGrowthTokens":25000}}');
-    console.log('OK: both profiles reported a reminder interval of ' + interval + ' tokens');
     console.log('OK: one confirmed fold on turn 4 agreed with actual request bodies on turns 4 and 5');
     await run(codex, 'PRESET_THIRD', sessionId);
     assert.equal(requests.length, 9);
@@ -287,6 +312,7 @@ try {
     const presetAgain = await stats(claude, sessionId);
     assert.equal(presetAgain.monitor.observedDispatches, 2, JSON.stringify(presetAgain.monitor));
     assert.equal(presetAgain.monitor.confirmedFolds, 0);
+    console.log('OK: both profiles reported a reminder interval of ' + interval + ' tokens');
     console.log('OK: the preset also reused Bili on its next dispatch without a flag');
   }
   for (const body of requests) {

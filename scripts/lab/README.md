@@ -2,6 +2,24 @@
 
 实验和验收脚本只在源码目录使用，不会随 Skill 安装。正式版默认设置保持不变。
 
+## v0.3.0-rc.2 提醒间隔预设验收
+
+2026-12-16 在 Windows 上使用 DSH Desktop 0.3.0-rc.2、billion-context 0.1.219 和本机模拟服务测试。在源码根目录分别运行以下命令即可复测。
+
+```bash
+node scripts/smoke-desktop.mjs --bili-preset 256k
+node scripts/smoke-desktop.mjs --bili-preset 400k
+node scripts/smoke-desktop.mjs --bili-preset 500k
+```
+
+| 预设 | headless 实测间隔 | sdk-preset 实测间隔 |
+| --- | ---: | ---: |
+| 256k | 256,000 | 256,000 |
+| 400k | 400,000 | 400,000 |
+| 500k | 500,000 | 500,000 |
+
+两份临时安装的 Skill 共用派发记录，首次指定预设，接续时省略参数。实测值来自本轮插件日志，原始测试配置保持为 25,000。每组模拟模型都在 headless 第 4 轮主动调用一次 `compress`，第 5 轮仍收到摘要和未折叠尾部。这个实验验证参数传递、折叠回执和跨进程接续，不能预测真模型主动折叠的时机、命中率或长任务成本。
+
 ## v0.3.0-rc.1 派发统计验收
 
 [验证记录](results/2026-12-15-rc1.csv)来自另一次 Windows 高峰时段测试。使用下方同一组合成任务，在两份临时安装的 Skill 间交替派发。每轮用另一个客户端的 `--session-stats` 核对实际会话 ID、轮次、用量和折叠回执，59 轮均一致。每组后两轮各盲测 5 个字段。

@@ -114,9 +114,11 @@ node skill/dsh-native/ds-task.mjs --session-id session-EXAMPLE --dry-run
 node skill/dsh-native/ds-task.mjs --session-id session-EXAMPLE --task "Summarize the remaining work"
 ```
 
-**How the dispatcher chooses.** An explicit `--with-bili` or `--no-bili-overlay` takes priority, followed by the session's saved choice, then `withBili` in the dispatch config (default `false`). Both `true` and `false` are saved under `$DSH_HOME/dispatch-bili/choices/` by the actual DSH session ID. Resuming by title, ID or project directory uses the same choice, even after a rename.
+**How the dispatcher chooses**
 
-New sessions, `--one-off` runs and temporary sessions created after a lock use the explicit flag or the config default. The same rule applies to older sessions without a saved choice. The dispatcher makes no assumptions about how Desktop handled earlier turns.
+1. `--bili-preset 400k` enables Bili and selects that preset. Passing `--with-bili` alone enables Bili and reapplies `biliPreset` from the dispatch config. Its default, `null`, keeps the plugin's own settings. `--no-bili-overlay` clears the preset and skips injection. It conflicts with both flags. Registered plugins can still run.
+2. Without those flags, the dispatcher reuses the last successful choice and preset from `$DSH_HOME/dispatch-bili/choices/`. Records follow the DSH session ID through title changes. Older on/off records keep their original choice with no preset.
+3. Without a saved choice, set `"withBili": true` to enable Bili by default and apply `biliPreset`. This applies to new sessions, `--one-off` runs, temporary sessions created after a lock and older sessions without records.
 
 **Check before switching.** The `--dry-run` JSON shows the effective choice in `withBili` and its source in `biliSource` (`flag`, `session` or `config`). The boolean `biliChange` is true only when the choice differs from an existing saved value. A preview sends no model request and starts no plugin. Previews and failed dispatches leave saved choices unchanged.
 
@@ -130,19 +132,22 @@ In one live test, enabling Bili mid-conversation increased context by about 5,70
 
 ## Verify the Bili settings in a dispatch
 
-To try a different reminder interval in a new session, put the following JSON in a separate UTF-8 file. Set `biliConfigFile` in the dispatch config to its absolute path. The 0.1.219 plugin reported a default interval of 50,000 tokens in our tests. A shorter interval may increase cache rebuild costs. A reminder alone cannot guarantee compression.
+The **local v0.3.0-rc.2 release candidate** accepts three values for `--bili-preset`. The `256k`, `400k` and `500k` presets correspond to 256,000, 400,000 and 500,000 tokens. They override only the global `compress.nudgeGrowthTokens` setting. This controls how much the context can grow before Bili may remind the model to compress. Reaching the interval does not guarantee compression.
 
-```json
-{ "compress": { "nudgeGrowthTokens": 25000 } }
+```bash
+node skill/dsh-native/ds-task.mjs --workdir ./my-project --new-session --bili-preset 400k --dry-run
+node skill/dsh-native/ds-task.mjs --workdir ./my-project --new-session --bili-preset 400k --task "Review the proposed changes"
 ```
 
-- This option applies to all dispatches with Bili active through an overlay or a registered bundle using this dispatch config. Use a separate dispatch config with `--config` for experiments. The dispatcher passes the file to the plugin without merging Desktop preferences or writing to the file.
-- Check `biliConfigSource` in `--dry-run`. An existing `BILI_CONFIG_FILE` environment variable takes priority, followed by `biliConfigFile`, then the plugin's own discovery. A running proxy may retain earlier settings.
-- After dispatch, check `monitor.latest.profile` and `monitor.latest.nudgeIntervalTokens` in `--session-stats`. The latter comes from the latest plugin diagnostic for that dispatch and is `null` when unavailable. Run `node scripts/smoke-desktop.mjs --custom-bili` for an isolated mock test of the 25,000-token interval in both profiles.
+- Check `biliPreset` and `biliNudgeGrowthTokens` in `--dry-run`. Both are `null` without a preset. `biliConfigSource` identifies the base configuration. The dispatcher checks the `BILI_CONFIG_FILE` environment variable first, then `biliConfigFile`, then the plugin defaults.
+- Presets require a local proxy. Any existing base file must contain a standard JSON object. The dispatcher creates a snapshot in a private temporary directory, isolates `XDG_STATE_HOME` for the run and leaves the original file unchanged. The snapshot may contain sensitive information. The dispatcher removes it on completion, but an abrupt exit may leave it behind.
+- After dispatch, inspect `monitor.latest` in `--session-stats`. Compare the selected `biliPreset` with `nudgeIntervalTokens`, the last interval the plugin reported for that turn. If the interval is unknown, its value is `null` and `warnings` includes `bili-preset-unverified`. If you see `bili-preset-mismatch`, check for model or route overrides.
+
+For a custom interval, save `{"compress":{"nudgeGrowthTokens":25000}}` in a separate UTF-8 JSON file, set `biliConfigFile` to its absolute path and leave `biliPreset` at `null`. Without a preset, a running proxy can keep its earlier settings. Plugin 0.1.219 reported a default interval of 50,000 tokens in our tests. Earlier reminders may increase cache rebuild costs.
 
 ## Session statistics
 
-The **local v0.3.0-rc.1 release candidate** can query an existing session without launching DSH or calling a model. Run one of these commands from the candidate's source directory. Use `--workdir` to narrow an ID or exact-title lookup to one project. With just `--workdir`, the dispatcher looks up the project's current dispatch session.
+The local release candidate can query an existing session without launching DSH or calling a model. Run one of these commands from the candidate's source directory. Use `--workdir` to narrow an ID or exact-title lookup to one project. With just `--workdir`, the dispatcher looks up the project's current dispatch session.
 
 ```bash
 node skill/dsh-native/ds-task.mjs --session-stats --session-id session-EXAMPLE
@@ -178,6 +183,7 @@ The dispatcher reads `$DSH_HOME/dispatch-config.json` with `DSH_HOME` defaulting
 | --- | --- | --- |
 | `lang` | `zh` | Summary language, `zh` or `en` |
 | `withBili` | `false` | Default Bili overlay preference for sessions without a saved choice or explicit flag |
+| `biliPreset` | `null` | Reminder interval when Bili is enabled. Choose `256k`, `400k` or `500k`. Use `null` to keep the plugin settings. |
 | `runtime` | `auto` | Runtime selection as described above |
 | `permissionMode` | `workspace-write` | Default for project dispatches. Review the saved mode for pinned conversations. |
 | `agent` | `{"provider":"deepseek-official","model":"deepseek-flash","reasoningEffort":"max"}` | A supplied object replaces the default. `null` leaves the headless model alone. The SDK path needs a provider and model. |
@@ -240,6 +246,8 @@ The [Windows long-session experiment](scripts/lab/README.md) recorded 15 T1 remi
 The offline smoke test runs the bundled CLI in a temporary home against a mock model on `127.0.0.1`. It creates a `standard` session via the SDK, resumes by ID, then creates a separate headless conversation and resumes it by ID and by generated title. For each profile, a second process attempts to resume a locked conversation. The test checks that it reports the lock and sends no extra prompt. It also checks the history and reply on the wire, a synthetic DSH skill in both profiles and `deepseek-flash` with `max` effort.
 
 Run `node scripts/smoke-desktop.mjs --with-bili` to include a temporary copy of your trusted Desktop plugin. With `billion-context` 0.1.219, the test checks for compression tools in both profiles. It enables the overlay explicitly on the first headless dispatch, then checks that later processes inherit the choice by ID and title. A scripted `compress` call replaces older text with a summary. Subsequent requests must retain the summary and recent messages while omitting the original text.
+
+Replace `--with-bili` in the smoke test with `--custom-bili` to check a 25,000-token interval in both profiles or with `--bili-preset 400k` to check the 400,000-token preset.
 
 **Historical tests, DSH 0.2.1-rc.3.** Earlier Windows 10 and macOS 26.5 runs covered npm dispatch, session continuation, lock fallback and Desktop grouping. These results predate the Desktop runtime selector, SDK preset support and Bili overlay. Treat DSH profile IDs and log formats as version-dependent.
 

@@ -46,14 +46,15 @@ node ds-task.mjs --session-stats --workdir "<项目目录>"
 
 - `usage` 按 DSH 历史统计。区分最近一笔输入、峰值和累计用量，缓存命中率按输入量加权。历史残缺时注明统计范围，费用区间不得当作账单。
 - `monitor` 只覆盖已监测的派发。用 `latest.profile` 和 `latest.nudgeIntervalTokens` 核对派发端实际观测到的插件间隔。提醒、调用 `compress` 和插件确认折叠是三个不同事件。仅用 `confirmedFolds` 报告确认次数，`null` 代表未知。折叠所在轮首末输入的变化也受工具输出影响。
-- `warnings` 只用于解释连续提醒或缓存变化。不要自动换会话、强制折叠或重发任务。用户要求调优时，可在独立派发配置里设置 `biliConfigFile`，指向单独的插件 JSON 文件。保留原有环境变量和 Profile。
+- `monitor.latest.biliPreset` 表示本轮选中的预设。`warnings` 中的 `bili-preset-unverified` 表示没有观测到间隔，`bili-preset-mismatch` 表示实测值与预设不符。向用户说明差异，不要自动换会话、强制折叠或重发任务。
 
 ## 常规派发
 
 - 同一个工作目录默认接续当前会话。需要切换主题或用户明确要求新开时使用 `--new-session`。并行的独立任务用 `--one-off`，保留项目原会话。
 - 不因超过 40 次调用、40 轮或 20 万 tokens 就换会话。配置 `maxToolLines` 只控制展示条数，`contextWarnTokens` 仅用于提醒。遇到模型窗口限制、压缩错误时报告实际情况。
 - 仅按目录自动接续时，确认原会话被锁或不存在才会在开始执行前尝试新会话。把是否接续及失败原因明确告知用户。
-- 用户要求使用 Bili Context 时，在首次预检和派发中添加 `--with-bili`。成功后按会话 ID 保存选择，再接续时省略开关。用 `--dry-run` 核对 `withBili` 和 `biliSource`。旧会话尚无记录时按派发配置处理。若 `biliChange` 为真，中途切换可能降低缓存命中率。仅按用户意图切换，勿在每轮交替开关。
+- 用户指定 Bili 提醒间隔时，在预检和派发中都加 `--bili-preset 400k`，可选 `256k`、`400k`、`500k`。此参数自动启用 Bili，临时覆盖全局 `compress.nudgeGrowthTokens`。提醒间隔不保证何时折叠。用 `--dry-run` 核对 `biliPreset` 和 `biliNudgeGrowthTokens`，实际间隔以派发后的统计为准。
+- 首次启用或明确要回到派发配置的预设时用 `--with-bili`。`biliPreset` 默认为 `null`，沿用插件配置。预设与开关按会话 ID 在成功后保存，续接时省略参数。检查 `biliSource` 和 `biliChange`，中途切换可能降低缓存命中率。仅按用户意图切换。保留现有 `biliConfigFile`、环境变量和 Profile。
 - `--no-bili-overlay` 会记住跳过注入的选择，目标 Profile 已登记的插件仍可运行。桌面插件按 Profile 登记，仅在兼容的 DSH 0.3.0-rc.2 标准布局中可临时引用桌面安装的 `billion-context`。插件可能调整压缩策略、启动本地代理、保存会话并检查更新。预检成功不保证实际折叠。遇到冲突请报告，勿覆盖 `cordis.patch.yml`。
 - 权限范围由任务和已有授权决定。使用只读权限做调研，修改项目一般使用 `workspace-write`。长任务应等待执行结束再验收。Windows PowerShell 5.1 乱码时可设 `[Console]::OutputEncoding = [Text.UTF8Encoding]::new()`。
 - 输出包含状态、会话 ID、用量和估算费用。说明费用只是估算，实际以账单为准。详细日志在 `~/.dsh/dispatch-logs/`，含任务和回复，注意隐私。退出码 0 表示完成，1 表示失败，2 表示参数错误。

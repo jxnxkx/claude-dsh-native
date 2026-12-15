@@ -101,9 +101,9 @@ node skill/dsh-native/ds-task.mjs --session-id session-EXAMPLE --task "继续核
 
 选择按以下顺序生效。
 
-1. 显式指定 `--with-bili` 请求使用 Bili，或 `--no-bili-overlay` 跳过派发器注入。跳过注入仍保留目标 Profile 已登记的插件。
-2. 省略开关时，沿用该会话上次成功派发的选择。开启和关闭都按真实会话 ID 保存在 `$DSH_HOME/dispatch-bili/choices/`，标题改名不影响选择。预检和失败的派发不会改写它。
-3. 没有记录时用配置里的 `withBili`，默认 `false`。新建、`--one-off`、遇锁临时新开以及升级前没有记录的会话都适用。派发器不会从桌面历史推断旧会话用过哪个插件。
+1. `--bili-preset 400k` 启用 Bili 并指定档位。单独传 `--with-bili` 会启用 Bili 并重新采用派发配置的 `biliPreset`，默认 `null` 表示沿用插件设置。`--no-bili-overlay` 清除预设、跳过注入，不能与前两项同用。目标 Profile 已登记的插件仍可运行。
+2. 省略这些参数时，沿用该会话上次成功派发的开关和预设。记录按真实会话 ID 保存到 `$DSH_HOME/dispatch-bili/choices/`，改名不影响选择。旧记录仅有开关时保留无预设状态。预检和失败的派发不会改写记录。
+3. 没有记录时按配置选择。只有设为 `"withBili": true` 才会默认启用 Bili 并应用 `biliPreset`。新建、`--one-off`、遇锁临时新开和无记录的旧会话都适用。
 
 用 `--dry-run` 查看 `withBili`、选择来源 `biliSource`（`flag`、`session` 或 `config`）及 `biliChange`（是否将改变已保存的选择）。同时检查 `billionContext` 中的目标 Profile。`listed` 表示已登记并找到包，`desktop-overlay` 表示本次计划引用桌面插件。
 
@@ -113,19 +113,22 @@ node skill/dsh-native/ds-task.mjs --session-id session-EXAMPLE --task "继续核
 
 ### 验证派发使用的 Bili 参数
 
-在新会话中单独试验提醒间隔时，把以下内容存到独立的 UTF-8 JSON 文件，再把该文件的绝对路径填入派发配置的 `biliConfigFile`。示例用 25,000 tokens，插件 0.1.219 在本次测试中的默认间隔是 50,000。间隔是触发提醒的条件之一，模型可能跳过折叠。
+**v0.3.0-rc.2 本地候选版**提供三档提醒间隔。`--bili-preset` 可选 `256k`、`400k`、`500k`，分别对应 256,000、400,000、500,000 tokens。预设只覆盖插件全局的 `compress.nudgeGrowthTokens`。它控制上下文增长多少后可以提醒模型折叠，达到间隔也不保证折叠。
 
-```json
-{ "compress": { "nudgeGrowthTokens": 25000 } }
+```bash
+node skill/dsh-native/ds-task.mjs --workdir ./my-project --new-session --bili-preset 400k --dry-run
+node skill/dsh-native/ds-task.mjs --workdir ./my-project --new-session --bili-preset 400k --task "检查数据清洗方案"
 ```
 
-- 通过 `--with-bili` 接入或在目标 Profile 登记插件后才使用此设置。文件是插件独立配置，派发器不会合并 Desktop 设置，不会写入该文件。它适用于使用同一派发配置的 Bili 会话。只想测试时，可以用 `--config` 指定独立的派发配置。
-- `--dry-run` 的 `biliConfigSource` 表示参数来源，已有 `BILI_CONFIG_FILE` 环境变量优先，其次是 `biliConfigFile`，再由插件自行查找配置。已运行的插件代理可能沿用启动时的设置。
-- 派发后检查 `--session-stats` 中的 `monitor.latest.profile` 和 `monitor.latest.nudgeIntervalTokens`。后者取本轮日志最后一次报告的间隔，缺少证据时为 `null`。这能核对派发端实际使用的参数。现有样本中，提前提醒可能增加缓存重建成本，建议保留原有默认设置。
+- 预检时看 `biliPreset` 和 `biliNudgeGrowthTokens`，未选预设时两项均为 `null`。`biliConfigSource` 显示基础配置来源，依次优先使用环境变量 `BILI_CONFIG_FILE`、派发配置 `biliConfigFile`、插件默认配置。
+- 预设要求使用本地代理，已有基础配置文件须为标准 JSON 对象。派发器在私有临时目录生成快照，隔离本轮的 `XDG_STATE_HOME`，不改原文件。快照可能含敏感信息，运行结束后自动清理，异常终止时可能残留。
+- 派发后用 `--session-stats` 查看 `monitor.latest` 里的 `profile`、本轮所选的 `biliPreset` 和插件最后报告的 `nudgeIntervalTokens`。未观测到间隔时，实测值为 `null`，`warnings` 包含 `bili-preset-unverified`。预设与实测不一致时会提示 `bili-preset-mismatch`，可检查模型或路由是否单独配置了间隔。
+
+如需自定义间隔，可把 `{"compress":{"nudgeGrowthTokens":25000}}` 存为独立的 UTF-8 JSON 文件，将绝对路径填入 `biliConfigFile`，并保持 `biliPreset` 为 `null`。不使用预设时，运行中的代理可能沿用旧配置。插件 0.1.219 在测试中的默认间隔为 50,000 tokens，提前提醒可能增加缓存重建成本。
 
 ### 会话统计
 
-**v0.3.0-rc.1 本地候选版**支持只读查询已有会话，无需启动 DSH 或调用模型。在候选版源码根目录任选一条命令。按 ID 或精确标题查询时可加 `--workdir` 限定项目，只传目录则查询该项目的当前派发会话。
+本地候选版支持只读查询已有会话，无需启动 DSH 或调用模型。在候选版源码根目录任选一条命令。按 ID 或精确标题查询时可加 `--workdir` 限定项目，只传目录则查询该项目的当前派发会话。
 
 ```bash
 node skill/dsh-native/ds-task.mjs --session-stats --session-id session-EXAMPLE
@@ -154,7 +157,7 @@ node skill/dsh-native/ds-task.mjs --runtime desktop --new-session --dry-run
 node scripts/smoke-desktop.mjs
 ```
 
-预检应显示 `runtime` 为 `desktop` 和对应的内置版本。集成测试会在临时目录安装两份 Skill，使用本机模拟模型核对接续和会话锁。若已安装可信的 Bili Context，可选跑 `node scripts/smoke-desktop.mjs --with-bili`，额外核对折叠摘要和默认提醒间隔。用 `node scripts/smoke-desktop.mjs --custom-bili` 在临时目录验证两个 Profile 都收到 25,000 的覆盖值。记录操作系统、芯片、Node、DSH 和测试结果即可。
+预检应显示 `runtime` 为 `desktop` 和对应的内置版本。集成测试会在临时目录安装两份 Skill，使用本机模拟模型核对接续和会话锁。若已安装可信的 Bili Context，可选跑 `node scripts/smoke-desktop.mjs --with-bili`，额外核对折叠摘要和默认提醒间隔。把开关换成 `--custom-bili` 或 `--bili-preset 400k`，可分别验证两个 Profile 收到 25,000 或 400,000 tokens 的提醒间隔。记录操作系统、芯片、Node、DSH 和测试结果即可。
 
 以下为旧版 DSH 0.2.1-rc.3 在 macOS 26（Apple Silicon）上的使用经验。若使用 Homebrew 安装 Node 24，可运行 `brew install node@24`，并把 `$(brew --prefix node@24)/bin` 加入 PATH。安装 Skill 后可运行 `node ~/.claude/skills/dsh-native/open-desktop.mjs --create-shortcut` 创建启动入口。
 
@@ -199,6 +202,7 @@ node scripts/smoke-desktop.mjs
 | `reuseSavedCredentials` | `false` | 见上一节 |
 | `maxToolLines` | `40` | 汇总里列出的工具调用条数 |
 | `withBili` | `false` | 没有显式开关和会话记录时使用的默认值。设为 `true` 可让新会话默认请求 Bili。 |
+| `biliPreset` | `null` | Bili 启用时的提醒间隔预设。可选 `256k`、`400k`、`500k`，`null` 沿用插件设置。 |
 | `runtime` | `auto` | 桌面优先，也可指定 `desktop` 或 `npm` |
 | `biliConfigFile` | `null` | 可选的独立插件 JSON 文件绝对路径。已有环境变量优先。 |
 | `contextWarnTokens` | `0` | 正数开启提醒，不换会话。原配置保留 |

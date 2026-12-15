@@ -22,7 +22,7 @@ import { appendRecord, dispatchRecord, formatStats, sessionStats } from './sessi
 export { estimateCost, isPeak, zonedParts } from './pricing.mjs';
 import { resolveRuntime } from './runtime.mjs';
 import { listDesktopSessions, resolveDesktopSession, PERMISSION_MODES } from './desktop-sessions.mjs';
-import { biliConfig, buildBiliOverlay, resolveBiliChoice, saveBiliChoice } from './bili.mjs';
+import { biliConfig, biliInterval, buildBiliOverlay, planBiliPreset, resolveBiliChoice, saveBiliChoice } from './bili.mjs';
 import { isSessionLocked, isSessionMissing, lockHint } from './session-lock.mjs';
 import { runPreset } from './sdk-session.mjs';
 import { queueAttach } from './attach-workspaces.mjs';
@@ -34,6 +34,7 @@ export const DEFAULT_CONFIG = {
   lang: 'zh',
   runtime: 'auto',
   withBili: false,
+  biliPreset: null,
   biliConfigFile: null,
   permissionMode: 'workspace-write',
   // Written into a --patch overlay for each run; set to null to keep whatever the headless profile says.
@@ -117,9 +118,10 @@ const HELP = `Usage: node ds-task.mjs [--workdir <dir>] (--task <text> | --task-
 
   --workdir <dir>        project directory (inferred for an indexed session)
   --runtime <name>       auto (Desktop first), desktop, npm
-  --with-bili            request Bili and remember it for this session after success
+  --bili-preset <name>   enable Bili with a reminder interval of 256k, 400k or 500k tokens
+  --with-bili            enable Bili with the configured preset (default: plugin settings)
   --no-bili-overlay      remember to skip injection (keeps an installed bundle active)
-                         omit both to reuse the session choice, then the withBili default
+                         omit all three to reuse the last successful choice for this session
   --session-title <text> resume by exact Desktop title. Use an ID for ambiguous titles.
   --list-sessions        show local titles, IDs, presets and paths without dispatching
   --session-stats        local usage and monitored fold receipts as JSON, without dispatching
@@ -154,6 +156,7 @@ export function loadConfig(file) {
   }
   const cfg = { ...DEFAULT_CONFIG, ...user };
   if (typeof cfg.withBili !== 'boolean') throw new Error('withBili must be true or false');
+  biliInterval(cfg.biliPreset);
   if (!Number.isSafeInteger(cfg.biliNudgeWarnTurns) || cfg.biliNudgeWarnTurns < 0) {
     throw new Error('biliNudgeWarnTurns must be a non-negative integer');
   }
@@ -279,7 +282,7 @@ async function main() {
       options: {
         workdir: { type: 'string' }, task: { type: 'string' }, 'task-file': { type: 'string' },
         'session-id': { type: 'string' }, 'new-session': { type: 'boolean' }, 'one-off': { type: 'boolean' },
-        'with-bili': { type: 'boolean' }, 'no-bili-overlay': { type: 'boolean' },
+        'with-bili': { type: 'boolean' }, 'no-bili-overlay': { type: 'boolean' }, 'bili-preset': { type: 'string' },
         runtime: { type: 'string' }, 'session-title': { type: 'string' },
         'dry-run': { type: 'boolean' }, 'list-sessions': { type: 'boolean' },
         'session-stats': { type: 'boolean' },
@@ -297,6 +300,12 @@ async function main() {
   if (present('session-id') && !/^\w[\w-]*$/.test(opts['session-id'])) return usage('bad session id');
   if (present('session-title') && !opts['session-title'].trim()) return usage('empty session title');
   if (present('workdir') && !opts.workdir.trim()) return usage('empty workdir');
+  const preset = opts['bili-preset'];
+  if (preset !== undefined) {
+    try { biliInterval(preset); } catch { return usage('--bili-preset must be 256k, 400k or 500k'); }
+    if (opts['no-bili-overlay']) return usage('choose --bili-preset or --no-bili-overlay');
+    if (opts['list-sessions']) return usage('--list-sessions does not take --bili-preset');
+  }
   const pinned = present('session-id') || present('session-title');
   if (opts['session-stats']) {
     const allowed = ['session-stats', 'session-id', 'session-title', 'workdir', 'config'];
@@ -352,7 +361,7 @@ async function main() {
   const biliFlag = opts['no-bili-overlay'] ? false : opts['with-bili'];
   const home = dshHome();
   function planBili(id) {
-    const choice = resolveBiliChoice(home, id, biliFlag, cfg.withBili);
+    const choice = resolveBiliChoice(home, id, biliFlag, cfg.withBili, preset, cfg.biliPreset);
     let overlay = '';
     if (choice.withBili) {
       try { overlay = buildBiliOverlay({ home, profile, runtime }); }
@@ -361,7 +370,9 @@ async function main() {
       }
     }
     const plugin = overlay ? 'desktop-overlay' : biliStatus(profile);
-    return { choice, overlay, plugin, settings: biliConfig(plugin, cfg.biliConfigFile) };
+    const settings = biliConfig(plugin, cfg.biliConfigFile);
+    const applyPreset = planBiliPreset(choice.biliPreset, settings, workDir);
+    return { choice, overlay, plugin, settings, applyPreset };
   }
   let bili = planBili(target);
   if (opts['dry-run']) {
@@ -371,7 +382,8 @@ async function main() {
       agent: cfg.agent && { provider: cfg.agent.provider, model: cfg.agent.model, reasoningEffort: cfg.agent.reasoningEffort },
       reuseSavedCredentials: cfg.reuseSavedCredentials, contextWarnTokens: cfg.contextWarnTokens,
       biliNudgeWarnTurns: cfg.biliNudgeWarnTurns, cacheDropWarnPoints: cfg.cacheDropWarnPoints,
-      maxToolLines, ...bili.choice, biliConfigSource: bili.settings.source, billionContext: { desktop: biliStatus('desktop'), [profile]: bili.plugin },
+      maxToolLines, ...bili.choice, biliNudgeGrowthTokens: biliInterval(bili.choice.biliPreset),
+      biliConfigSource: bili.settings.source, billionContext: { desktop: biliStatus('desktop'), [profile]: bili.plugin },
     }, null, 2));
     return 0;
   }
@@ -414,12 +426,17 @@ async function main() {
       env.BILI_SESSIONS_DIR = path.join(home, 'dispatch-bili', profile, 'sessions');
     }
     if (bili.settings.file) env.BILI_CONFIG_FILE = bili.settings.file;
-    observation = bili.settings.source !== 'inactive'
-      ? startBiliObservation({ ...process.env, ...env }) : null;
-    return runner({
-      runtime: { ...runtime, env }, sid, workDir, text, mode, explicitMode: pinned ? opts.mode : mode,
-      patchFile, eventsPath, stderrPath, agent: cfg.agent,
-    });
+    const launch = (overrides) => {
+      Object.assign(env, overrides);
+      observation = bili.settings.source !== 'inactive'
+        ? startBiliObservation({ ...process.env, ...env }) : null;
+      return runner({
+        runtime: { ...runtime, env }, sid, workDir, text, mode, explicitMode: pinned ? opts.mode : mode,
+        patchFile, eventsPath, stderrPath, agent: cfg.agent,
+      });
+    };
+    if (!bili.applyPreset) return launch();
+    return bili.applyPreset(path.join(logDir, sid ? 'bili-resume' : 'bili-new'), launch);
   };
   let result = await run(target);
   let note = '';
@@ -487,7 +504,7 @@ async function main() {
     exit = 1;
   }
   if (exit === 0 && confirmed && completed && !errorEv && bili.choice.biliSource !== 'session') {
-    try { saveBiliChoice(home, sid, bili.choice.withBili); }
+    try { saveBiliChoice(home, sid, bili.choice.withBili, bili.choice.biliPreset); }
     catch (err) {
       // The task already ran. A metadata write failure must not invite a retry.
       choiceWarning = cfg.lang === 'en' ? 'Task completed. Could not save the Bili choice. ' + err.message
@@ -514,7 +531,7 @@ async function main() {
   if (confirmed) {
     try {
       const after = sessionHistory(sid);
-      const record = dispatchRecord({ before, after, profile, plugin: bili.plugin, toolCalls, diagnostics: observation?.(sid) });
+      const record = dispatchRecord({ before, after, profile, plugin: bili.plugin, biliPreset: bili.choice.biliPreset, toolCalls, diagnostics: observation?.(sid) });
       if (record.requests) {
         const prompt = record.hit + record.miss;
         const pct = prompt ? Math.round(100 * record.hit / prompt) : 0;

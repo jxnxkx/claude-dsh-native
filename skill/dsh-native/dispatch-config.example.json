@@ -2,6 +2,7 @@
   "lang": "zh",
   "runtime": "auto",
   "withBili": false,
+  "biliPreset": null,
   "biliConfigFile": null,
   "permissionMode": "workspace-write",
   "agent": {

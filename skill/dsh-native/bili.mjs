@@ -1,6 +1,7 @@
 // Optional per-invocation Bili wiring. Resolve only the published native entries
 // of an enabled profile dependency. Never execute plugin code during discovery.
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { createHash, randomUUID } from 'node:crypto';
 import { pathToFileURL } from 'node:url';
@@ -16,23 +17,91 @@ const TEMPLATES = {
   'sdk-preset': [BASE, '@deepseek-ai/dsh-sdk-app', '@deepseek-ai/dsh-sdk-preset'],
 };
 
-// The plugin reads its own complete JSON file. Never merge, copy or write to
-// that file. An inherited override belongs to the caller and takes precedence.
+export const BILI_INTERVALS = Object.freeze({ '256k': 256000, '400k': 400000, '500k': 500000 });
+
+export function biliInterval(preset) {
+  if (preset == null) return null;
+  if (typeof preset !== 'string' || !Object.hasOwn(BILI_INTERVALS, preset)) {
+    throw Error('biliPreset must be 256k, 400k or 500k');
+  }
+  return BILI_INTERVALS[preset];
+}
+
+const isObject = value => value && typeof value === 'object' && !Array.isArray(value);
+function readConfig(file) {
+  try {
+    if (!fs.statSync(file).isFile()) throw Error();
+    const data = JSON.parse(fs.readFileSync(file, 'utf8').replace(/^\uFEFF/, ''));
+    if (!isObject(data)) throw Error();
+    const interval = data.compress?.nudgeGrowthTokens;
+    if (interval !== undefined && (!Number.isSafeInteger(interval) || interval <= 0)) throw Error();
+    return data;
+  } catch {
+    // A JSON syntax error can contain a snippet of a provider secret.
+    throw Error('Check biliConfigFile: expected a readable JSON object with a positive integer compress.nudgeGrowthTokens if set');
+  }
+}
+
+// With no preset, pass the caller's complete file through to Bili as before.
 export function biliConfig(plugin, file, env = process.env) {
   if (plugin !== 'listed' && plugin !== 'desktop-overlay') return { source: 'inactive' };
   if (env.BILI_CONFIG_FILE !== undefined) return { source: 'environment' };
   if (file == null) return { source: 'plugin-default' };
   if (typeof file !== 'string' || !path.isAbsolute(file)) throw Error('biliConfigFile must be an absolute JSON file path');
-  try {
-    if (!fs.statSync(file).isFile()) throw Error();
-    const data = JSON.parse(fs.readFileSync(file, 'utf8'));
-    if (!data || Array.isArray(data) || typeof data !== 'object') throw Error();
-    const interval = data.compress?.nudgeGrowthTokens;
-    if (interval !== undefined && (!Number.isSafeInteger(interval) || interval <= 0)) throw Error();
-  } catch {
-    throw Error('Check biliConfigFile: expected a readable JSON object with a positive integer compress.nudgeGrowthTokens if set');
-  }
+  readConfig(file);
   return { source: 'config', file };
+}
+
+// Mirror 0.1.219's path and named-config lookup in the child's working directory.
+function presetBase(settings, workDir, env) {
+  if (settings.file) return settings.file;
+  const dir = path.resolve(workDir, env.XDG_CONFIG_HOME || path.join(os.homedir(), '.config'), BILI);
+  const ref = env.BILI_CONFIG_FILE;
+  if (!ref) return path.join(dir, BILI + '.json');
+  const file = path.resolve(workDir, ref);
+  return /[/\\]/.test(ref) || fs.statSync(file, { throwIfNoEntry: false })?.isFile()
+    ? file : path.join(dir, ref + '.json');
+}
+
+// Validate even on --dry-run, but keep the snapshot inside the closure and
+// create it only while the child is running. Never save it in dispatch logs.
+export function planBiliPreset(preset, settings, workDir, env = process.env) {
+  const interval = biliInterval(preset);
+  if (interval === null) return null;
+  const file = presetBase(settings, workDir, env);
+  const optional = !settings.file && !env.BILI_CONFIG_FILE;
+  const data = optional && !fs.statSync(file, { throwIfNoEntry: false }) ? {} : readConfig(file);
+  if (data.compress !== undefined && !isObject(data.compress)) throw Error('Bili preset requires a JSON object for compress');
+  if (env.BILI_MCP_PROXY?.trim() || data.native?.attachUrl || data.native?.attachExternal === true) {
+    throw Error('A Bili preset needs a local proxy. Check BILI_MCP_PROXY and native.attachUrl/attachExternal.');
+  }
+  // Egress modules are resolved relative to the original config, not the cwd.
+  if (Array.isArray(data.egressTransforms)) {
+    for (const item of data.egressTransforms) {
+      if (typeof item?.module === 'string' && item.module.trim()) {
+        item.module = path.resolve(path.dirname(file), item.module.trim());
+      }
+    }
+  }
+  data.compress = { ...data.compress, nudgeGrowthTokens: interval };
+  return async (stateHome, launch) => {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-bili-'));
+    const snapshot = path.join(tmp, 'config.json');
+    try {
+      fs.writeFileSync(snapshot, JSON.stringify(data), { mode: 0o600, flag: 'wx' });
+      // The proxy registry ignores config paths. Isolate it for each attempt
+      // without changing the session store or reconfiguring a running proxy.
+      return await launch({ BILI_CONFIG_FILE: snapshot, XDG_STATE_HOME: stateHome });
+    } finally {
+      try {
+        fs.rmSync(snapshot, { force: true });
+        fs.rmdirSync(tmp);
+      } catch {
+        // Cleanup failure must not invite a retry of a completed task.
+        console.error('Could not remove temporary Bili configuration. Check ' + tmp);
+      }
+    }
+  };
 }
 
 // Keep a choice per DSH conversation, independent of the workdir's current
@@ -42,34 +111,40 @@ function choiceFile(home, sid) {
   return path.join(home, 'dispatch-bili', 'choices', key + '.json');
 }
 
-export function resolveBiliChoice(home, sid, flag, defaultValue) {
+export function resolveBiliChoice(home, sid, flag, defaultValue, preset, defaultPreset = null) {
   let saved;
   if (sid) {
     const file = choiceFile(home, sid);
     try {
-      saved = JSON.parse(fs.readFileSync(file, 'utf8'))?.withBili;
-      if (typeof saved !== 'boolean') throw new Error('invalid withBili');
+      saved = JSON.parse(fs.readFileSync(file, 'utf8'));
+      if (typeof saved?.withBili !== 'boolean' || (saved.biliPreset != null && !saved.withBili)) {
+        throw new Error('invalid Bili choice');
+      }
+      biliInterval(saved.biliPreset);
     } catch (err) {
-      if (err.code !== 'ENOENT' && flag === undefined) {
+      if (err.code !== 'ENOENT' && flag === undefined && preset === undefined) {
         throw new Error('Cannot read Bili choice at ' + file + '. Specify --with-bili or --no-bili-overlay to replace it.');
       }
       saved = undefined;
     }
   }
-  const withBili = flag ?? saved ?? defaultValue;
+  const explicit = flag !== undefined || preset !== undefined;
+  const withBili = preset !== undefined || (flag ?? saved?.withBili ?? defaultValue);
+  // A pre-preset choice intentionally keeps following the plugin's own file.
+  const biliPreset = !withBili ? null : !explicit && saved ? saved.biliPreset ?? null : preset ?? defaultPreset;
   return {
-    withBili,
-    biliSource: flag !== undefined ? 'flag' : saved !== undefined ? 'session' : 'config',
-    biliChange: saved !== undefined && saved !== withBili,
+    withBili, biliPreset,
+    biliSource: explicit ? 'flag' : saved ? 'session' : 'config',
+    biliChange: !!saved && (saved.withBili !== withBili || (saved.biliPreset ?? null) !== biliPreset),
   };
 }
 
-export function saveBiliChoice(home, sid, withBili) {
+export function saveBiliChoice(home, sid, withBili, biliPreset = null) {
   const file = choiceFile(home, sid);
   fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
   const tmp = file + '.' + randomUUID() + '.tmp';
   try {
-    fs.writeFileSync(tmp, JSON.stringify({ withBili }) + '\n', { mode: 0o600, flag: 'wx' });
+    fs.writeFileSync(tmp, JSON.stringify({ withBili, biliPreset: biliPreset ?? undefined }) + '\n', { mode: 0o600, flag: 'wx' });
     fs.renameSync(tmp, file);
   } finally {
     fs.rmSync(tmp, { force: true });

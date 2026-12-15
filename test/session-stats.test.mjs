@@ -154,3 +154,22 @@ test('never append counters through a hard link into another file', t => {
   assert.throws(() => f.append([sample(2, 20, 80)]), /Invalid dispatch-stats file/);
   assert.equal(fs.readFileSync(file, 'utf8'), original);
 });
+
+test('requested preset and reported interval are independent, with explicit missing and mismatch warnings', t => {
+  const { home } = fixture(t);
+  const after = history(sample(1, 200, 40));
+  for (const [measured, warning] of [[null, 'bili-preset-unverified'], [475000, 'bili-preset-mismatch'], [400000, null]]) {
+    const id = String(measured);
+    const record = dispatchRecord({ before: null, after, profile: 'sdk-preset', plugin: 'listed',
+      biliPreset: '400k', toolCalls: [], diagnostics: measured ? { ...nudge, nudgeIntervalTokens: measured } : undefined });
+    appendRecord(id, record, home);
+    const view = sessionStats(id, cfg, home, after);
+    assert.equal(view.monitor.latest.biliPreset, '400k');
+    assert.equal(view.monitor.latest.nudgeIntervalTokens, measured);
+    assert.deepEqual(view.warnings, warning ? [warning] : []);
+    if (warning) {
+      for (const lang of ['en', 'zh']) assert.match(formatStats(view, lang).at(-1), /400k/);
+    }
+    assert.throws(() => appendRecord(id, { ...record, biliPreset: 'private' }, home), /Invalid session counters/);
+  }
+});

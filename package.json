@@ -1,6 +1,6 @@
 {
   "name": "claude-dsh-native",
-  "version": "0.3.0-rc.1",
+  "version": "0.3.0-rc.2",
   "private": true,
   "description": "Dispatch from Claude Code or Codex to DeepSeek Harness Desktop or CLI, resuming sessions by title, ID or working directory.",
   "type": "module",

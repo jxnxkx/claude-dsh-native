@@ -5,7 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { spawnSync } from 'node:child_process';
-import { biliConfig, buildBiliOverlay, resolveBiliChoice, saveBiliChoice } from '../skill/dsh-native/bili.mjs';
+import { biliConfig, biliInterval, buildBiliOverlay, planBiliPreset, resolveBiliChoice, saveBiliChoice } from '../skill/dsh-native/bili.mjs';
 
 const templates = {
   desktop: ['@deepseek-ai/dsh-base', '@deepseek-ai/dsh-web-app'],
@@ -71,7 +71,9 @@ test('fallback rebuilds the Bili patch and environment for the new ID and leaves
     const patch = fs.readFileSync(args[args.indexOf('--patch') + 1], 'utf8');
     const dir = process.env.BILI_SESSIONS_DIR || null;
     const send = e => console.log(JSON.stringify(e));
-    fs.appendFileSync('calls', JSON.stringify({ patch, dir }) + '\\n');
+    const file = process.env.BILI_CONFIG_FILE;
+    const interval = file ? JSON.parse(fs.readFileSync(file, 'utf8')).compress.nudgeGrowthTokens : null;
+    fs.appendFileSync('calls', JSON.stringify({ patch, dir, interval, file }) + '\\n');
     if (args.includes('--session-id')) {
       send({ type: 'error', message: process.env.REASON });
       process.exitCode = 1;
@@ -85,16 +87,20 @@ test('fallback rebuilds the Bili patch and environment for the new ID and leaves
   const key = process.platform === 'win32' ? home.toLowerCase() : home;
   const config = write('dispatch-config.json', { reuseSavedCredentials: true, attachToWorkspaces: false });
   const reg = write('dispatch-sessions.json', { [key]: { sessionId: 'old' } });
-  saveBiliChoice(home, 'old', true);
+  saveBiliChoice(home, 'old', true, '500k');
   for (const reason of ['session "old" is already owned by an active write handle', 'session old does not exist']) {
     const env = { ...process.env, HOME: home, USERPROFILE: home, DSH_HOME: home, DSH_BIN: bin,
-      DSH_NODE: process.execPath, DS_DISPATCH_CONFIG: config, REASON: reason };
+      DSH_NODE: process.execPath, DS_DISPATCH_CONFIG: config, REASON: reason, XDG_CONFIG_HOME: path.join(home, 'config') };
     for (const key of Object.keys(env)) if (/^(BILI_|BILLION_CONTEXT_)/i.test(key)) delete env[key];
     const r = spawnSync(process.execPath, [cli, '--workdir', home, '--task', 'continue'], {
       cwd: home, env, encoding: 'utf8', windowsHide: true, timeout: 10000,
     });
     assert.equal(r.status, 0, r.stdout + r.stderr);
     const [resume, fresh] = fs.readFileSync(path.join(home, 'calls'), 'utf8').trim().split('\n').slice(-2).map(JSON.parse);
+    assert.equal(resume.interval, 500000);
+    assert.equal(fs.existsSync(resume.file), false);
+    assert.equal(fresh.interval, null);
+    assert.equal(resolveBiliChoice(home, 'old', undefined, false).biliPreset, '500k');
     assert.match(resume.patch, /bili-native/);
     assert.equal(resume.dir, path.join(home, 'dispatch-bili', 'headless', 'sessions'));
     assert.doesNotMatch(fresh.patch, /bili-native/);
@@ -218,4 +224,150 @@ test('optional Bili file is passed only for active plugins and never overrides t
   fs.writeFileSync(file, value);
   assert.deepEqual(biliConfig('desktop-overlay', file, {}), { source: 'config', file });
   assert.equal(fs.readFileSync(file, 'utf8'), value);
+});
+
+test('three decimal presets, old choices, explicit resets and corrupt metadata', t => {
+  const { home } = fixture(t);
+  for (const name of ['256k','400k','500k']) assert.equal(biliInterval(name), parseInt(name) * 1000);
+  for (const bad of [256000, '256K', '520k', 'auto', '', ['400k'], '__proto__', 'constructor']) {
+    assert.throws(() => biliInterval(bad), /256k/);
+  }
+  assert.equal(biliInterval(null), null);
+  const select = (flag, preset, enabled = true) => resolveBiliChoice(home, 'A', flag, enabled, preset, '400k');
+  assert.equal(select().biliPreset, '400k');
+  assert.equal(select(undefined, undefined, false).biliPreset, null);
+  assert.equal(select(undefined, '256k', false).withBili, true);
+  saveBiliChoice(home, 'A', true);
+  assert.equal(select().biliPreset, null);
+  assert.equal(select().biliSource, 'session');
+  saveBiliChoice(home, 'A', true, '500k');
+  assert.equal(select().biliPreset, '500k');
+  assert.equal(select(true).biliPreset, '400k');
+  assert.equal(select(false).biliPreset, null);
+  assert.equal(select(undefined, '256k').biliChange, true);
+  assert.equal(select(undefined, '500k').biliChange, false);
+  const dir = path.join(home, 'dispatch-bili', 'choices');
+  fs.writeFileSync(path.join(dir, fs.readdirSync(dir)[0]), '{"withBili":true,"biliPreset":"bad"}');
+  assert.throws(() => select(), /Cannot read Bili choice/);
+  assert.equal(select(undefined, '256k').biliPreset, '256k');
+});
+
+test('snapshots preserve unrelated settings, including providers, and are removed on failure as well as success', async t => {
+  const { home, write } = fixture(t);
+  const base = { compress: { nudgeGrowthTokens: 475000, minPressureBenefitTokens: 50000 },
+    ccr: { enabled: true }, providers: { demo: { token: 'private-placeholder' } } };
+  const initial = '\uFEFF' + JSON.stringify(base);
+  const file = write('config/billion-context/billion-context.json', initial);
+  const dir = path.dirname(file);
+  const env = { XDG_CONFIG_HOME: path.join(home, 'config') };
+  const configs = [
+    [{ source: 'plugin-default' }, env],
+    [biliConfig('listed', file, {}), {}],
+    [{ source: 'environment' }, { ...env, BILI_CONFIG_FILE: 'billion-context' }],
+    [{ source: 'environment' }, { ...env, BILI_CONFIG_FILE: path.relative(home, file) }],
+  ];
+  for (const [settings, vars] of configs) {
+    const launch = planBiliPreset('400k', settings, home, vars);
+    let used;
+    const run = async child => {
+      used = child.BILI_CONFIG_FILE;
+      assert.notEqual(used, file);
+      assert.equal(child.XDG_STATE_HOME, home);
+      if (process.platform !== 'win32') assert.equal(fs.statSync(used).mode & 0o077, 0);
+      assert.deepEqual(JSON.parse(fs.readFileSync(used)), { ...base, compress: { ...base.compress, nudgeGrowthTokens: 400000 } });
+      return 'completed';
+    };
+    assert.equal(await launch(home, run), 'completed');
+    assert.equal(fs.existsSync(path.dirname(used)), false);
+    await assert.rejects(launch(home, async child => { await run(child); throw Error('launch failed'); }), /launch failed/);
+    assert.equal(fs.existsSync(path.dirname(used)), false);
+    assert.equal(fs.readFileSync(file, 'utf8'), initial);
+    assert.deepEqual(fs.readdirSync(dir), ['billion-context.json']);
+  }
+});
+
+test('presets check explicit inputs and proxy conflicts before launch, never exposing JSON excerpts', async t => {
+  const { home, write } = fixture(t);
+  const env = { XDG_CONFIG_HOME: home };
+  const prepare = (vars, preset = '256k') => planBiliPreset(preset, { source: 'environment' }, home, { ...env, ...vars });
+  const bad = { BILI_CONFIG_FILE: 'private' };
+  assert.equal(prepare(bad, null), null);
+  assert.throws(() => prepare(bad), /readable JSON/);
+  for (const data of ['{"token":private}', { compress: [] }, { native: { attachUrl: 'private' } }, { native: { attachExternal: true } }]) {
+    write('billion-context/private.json', data);
+    assert.throws(() => prepare(bad), err => !err.message.includes('private'));
+  }
+  assert.throws(() => prepare({ BILI_MCP_PROXY: 'http://localhost' }), /local proxy/);
+  const apply = prepare({});
+  await apply(home, child => {
+    assert.deepEqual(JSON.parse(fs.readFileSync(child.BILI_CONFIG_FILE)), { compress: { nudgeGrowthTokens: 256000 } });
+  });
+  assert.equal(fs.existsSync(path.join(home, 'billion-context', 'billion-context.json')), false);
+});
+
+test('flag, config and saved choices agree on preview, failure, successful switch and reset', t => {
+  const { home, profile, write } = fixture(t);
+  profile('desktop', 'enabled');
+  write('package.json', { name: '@deepseek-ai/dsh', version: '0.3.0-rc.2' });
+  const bin = write('lib/bin.mjs', [
+    "import fs from 'node:fs';",
+    "const file = process.env.BILI_CONFIG_FILE;",
+    "const interval = file ? JSON.parse(fs.readFileSync(file, 'utf8')).compress.nudgeGrowthTokens : null;",
+    "fs.appendFileSync('calls', JSON.stringify({ interval, file }) + '\\n');",
+    "const send = e => console.log(JSON.stringify(e));",
+    "send({type:'session',sessionId:'s1'}); send({type:'status',phase:'turn_start'});",
+    "send({type:'status',phase:'turn_end',reason:{kind: process.env.MOCK_STOP || 'completed'}});",
+    "send({type:'final',sessionId:'s1',text:'ok'});",
+  ].join('\n'));
+  const cli = fileURLToPath(new URL('../skill/dsh-native/ds-task.mjs', import.meta.url));
+  const base = write('service.json', { compress: { nudgeGrowthTokens: 475000 }, providers: { demo: 'not-for-logs' } });
+  const initial = fs.readFileSync(base, 'utf8');
+  const config = { withBili: true, biliPreset: '256k', biliConfigFile: base, attachToWorkspaces: false };
+  const env = { ...process.env, HOME: home, USERPROFILE: home, DSH_HOME: home, DSH_BIN: bin, DSH_NODE: process.execPath,
+    TMPDIR: home, TMP: home, TEMP: home, DS_DISPATCH_CONFIG: write('dispatch-config.json', config) };
+  for (const key of Object.keys(env)) if (/^(BILI_|BILLION_CONTEXT_)/i.test(key)) delete env[key];
+  const run = (...args) => spawnSync(process.execPath, [cli, '--workdir', home, ...args], {
+    cwd: home, env, encoding: 'utf8', windowsHide: true, timeout: 10000,
+  });
+  const preview = (...args) => {
+    const result = run('--dry-run', ...args);
+    assert.equal(result.status, 0, result.stderr);
+    assert.doesNotMatch(result.stdout, /not-for-logs|service\.json/);
+    return JSON.parse(result.stdout);
+  };
+  for (const args of [['--bili-preset','256'], ['--bili-preset','500k','--no-bili-overlay'],
+    ['--bili-preset','400k','--list-sessions'], ['--bili-preset','400k','--session-stats']]) {
+    assert.equal(run('--dry-run', ...args).status, 2);
+  }
+  write('dispatch-config.json', { ...config, biliPreset: 'invalid' });
+  assert.match(run('--dry-run').stderr, /biliPreset/);
+  write('dispatch-config.json', config);
+  assert.equal(preview().biliNudgeGrowthTokens, 256000);
+  assert.equal(preview('--bili-preset','500k').biliConfigSource, 'config');
+  assert.equal(preview('--no-bili-overlay').biliNudgeGrowthTokens, null);
+  assert.equal(fs.existsSync(path.join(home,'dispatch-logs')), false);
+  assert.equal(fs.existsSync(path.join(home,'dispatch-bili')), false);
+  assert.equal(run('--task','start','--bili-preset','400k').status, 0);
+  assert.equal(preview().biliSource, 'session');
+  assert.equal(preview().biliPreset, '400k');
+  assert.equal(preview('--bili-preset','500k').biliChange, true);
+  env.MOCK_STOP = 'cancelled';
+  assert.equal(run('--task','stop','--bili-preset','500k').status, 1);
+  delete env.MOCK_STOP;
+  assert.equal(preview().biliPreset, '400k');
+  assert.equal(run('--task','next').status, 0);
+  assert.equal(run('--task','switch','--bili-preset','500k').status, 0);
+  assert.equal(preview().biliPreset, '500k');
+  write('dispatch-config.json', { ...config, biliPreset: null });
+  assert.equal(run('--task','reset','--with-bili').status, 0);
+  assert.equal(preview().biliPreset, null);
+  const calls = fs.readFileSync(path.join(home, 'calls'), 'utf8').trim().split('\n').map(JSON.parse);
+  assert.deepEqual(calls.map(c => c.interval), [400000, 500000, 400000, 500000, 475000]);
+  assert.equal(calls.at(-1).file, base);
+  for (const c of calls.slice(0, -1)) assert.equal(fs.existsSync(c.file), false);
+  assert.equal(fs.readFileSync(base, 'utf8'), initial);
+  for (const file of fs.readdirSync(path.join(home, 'dispatch-logs'), { recursive: true })) {
+    const full = path.join(home, 'dispatch-logs', file);
+    if (fs.statSync(full).isFile()) assert.doesNotMatch(fs.readFileSync(full, 'utf8'), /not-for-logs/);
+  }
 });
